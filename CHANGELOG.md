@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.1
+
 - Lockfiles download from `registry.npmjs.org` instead of a third-party mirror, so a clean `npm ci` no longer depends on it. Package versions and integrity hashes are unchanged.
 - `traceyard guard` now reruns the receipt's test at the failing commit and at `HEAD`, ignoring cached results. Before, it trusted the receipt file, so a rejected receipt could be edited, given a new digest and pass. A guard now takes about as long as a `verify`, can return `BLOCKED`, and returns `NEEDS_REVIEW` when the receipt's failing commit is not on `HEAD`'s first-parent line unless you pass `--before`. [CLI guide](docs/CLI.md)
 - `guard` no longer says a change is safe to open or merge. A pass covers one test.

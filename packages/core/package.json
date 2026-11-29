@@ -1,6 +1,6 @@
 {
   "name": "@traceyard/core",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Run one test at an exact commit and get a structured result. No server, no network.",
   "license": "MIT",
