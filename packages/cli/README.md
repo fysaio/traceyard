@@ -2,7 +2,7 @@
 
 The `traceyard` CLI provides core verification commands (`repro`, `check`, `verify`, and `receipt`) plus `guard`, `explain`, `inspect`, and the local `mcp` server. It is a thin layer over [`@traceyard/core`](../core). See the [full CLI and MCP reference](../../docs/CLI.md).
 
-Released versions are available with `npx traceyard@<version>`; the current release is `0.1.0`. For repository development, from the repository root with Node.js 22.12.0 or newer:
+Released versions are available with `npx traceyard@<version>`; the current release is `0.1.1`. For repository development, from the repository root with Node.js 22.12.0 or newer:
 
 ```bash
 npm ci

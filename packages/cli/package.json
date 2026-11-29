@@ -1,6 +1,6 @@
 {
   "name": "@traceyard/cli",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Reproduce a failing test at the exact commit, check a fix, and record a receipt that it passed. No account, no server.",
   "license": "MIT",
