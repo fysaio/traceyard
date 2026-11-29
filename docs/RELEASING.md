@@ -1,6 +1,6 @@
 # Releasing
 
-One semver tag publishes the release artifacts. The current release is `0.1.0` (`v0.1.0`); the action major tag is intentionally not available during the 0.x series.
+One semver tag publishes the release artifacts. The current release is `0.1.1` (`v0.1.1`); the action major tag is intentionally not available during the 0.x series.
 
 | What                | Where                                                                                       |
 | ------------------- | ------------------------------------------------------------------------------------------- |

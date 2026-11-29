@@ -20,10 +20,10 @@ If the failure does not reproduce, **Check for flakiness** can run three fresh c
 Released CLI usage is available without installing globally:
 
 ```bash
-npx traceyard@0.1.0 repro src/cart.test.ts --at <failing-sha>
-npx traceyard@0.1.0 check
-npx traceyard@0.1.0 verify
-npx traceyard@0.1.0 guard
+npx traceyard@0.1.1 repro src/cart.test.ts --at <failing-sha>
+npx traceyard@0.1.1 check
+npx traceyard@0.1.1 verify
+npx traceyard@0.1.1 guard
 ```
 
 The CLI runs tests locally and does not require a TraceYard account or server. Dependency installation, optional Git fetching, and the initial `npx` package bootstrap can use the network. From a source checkout, after `npm ci` and with Node.js 22.12.0 or newer, use `node packages/cli/bin/traceyard.mjs ...` instead. See the [CLI guide](docs/CLI.md) for commands, JSON output, MCP, and exit codes.

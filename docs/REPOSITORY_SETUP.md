@@ -158,7 +158,7 @@ node /path/to/traceyard/agent/cli.mjs connect .
 node /path/to/traceyard/agent/cli.mjs run .
 ```
 
-`scan` only prints source discoveries locally. `connect` uploads discovery without running application commands. `run` installs locked dependencies and executes configured checks on your machine. Local scripts receive your local environment except TraceYard's API key; configure test services deliberately. This runner flow is separate from the public npm CLI, which is available as `npx traceyard@0.1.0`.
+`scan` only prints source discoveries locally. `connect` uploads discovery without running application commands. `run` installs locked dependencies and executes configured checks on your machine. Local scripts receive your local environment except TraceYard's API key; configure test services deliberately. This runner flow is separate from the public npm CLI, which is available as `npx traceyard@0.1.1`.
 
 ## The Traceyard action
 

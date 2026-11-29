@@ -8,7 +8,7 @@ docker compose up -d
 open http://localhost:8787
 ```
 
-`docker compose up` uses the published image `ghcr.io/fysaio/traceyard`. From a clone of this repository, `docker compose up --build` builds the image from source instead. Set `TRACEYARD_VERSION` to pin an existing release, for example `TRACEYARD_VERSION=0.1.0`; choose the tag from the [GitHub Releases](https://github.com/fysaio/traceyard/releases) or Packages page.
+`docker compose up` uses the published image `ghcr.io/fysaio/traceyard`. From a clone of this repository, `docker compose up --build` builds the image from source instead. Set `TRACEYARD_VERSION` to pin an existing release, for example `TRACEYARD_VERSION=0.1.1`; choose the tag from the [GitHub Releases](https://github.com/fysaio/traceyard/releases) or Packages page.
 
 ## What runs
 
