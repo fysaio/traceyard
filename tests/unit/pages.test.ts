@@ -50,5 +50,7 @@ it("explains agent setup without exposing retired workflow recovery", () => {
   vi.unstubAllGlobals();
   expect(html).toContain("https://traceyard.test/mcp");
   expect(html).toContain("Connect an agent");
+  expect(html).toContain("Copy setup request");
+  expect(html).toContain("Do not install a package");
   expect(html).not.toMatch(/recover/i);
 });

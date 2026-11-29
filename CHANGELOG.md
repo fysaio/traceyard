@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The **Agents** page has one **Copy setup request** button for every client, in place of per-client steps. The request tells the agent to add the hosted server itself, not to install anything locally, and to stop for sign-in and repository approval. [Setup](docs/MCP.md)
+
 ## 0.1.1
 
 - Lockfiles download from `registry.npmjs.org` instead of a third-party mirror, so a clean `npm ci` no longer depends on it. Package versions and integrity hashes are unchanged.

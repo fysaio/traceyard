@@ -8,7 +8,7 @@ Run `npx traceyard mcp` to give an agent six local tools—`reproduce`, `check`,
 
 ## Hosted MCP
 
-The hosted server is available at `https://traceyard.pilotsaviour229.workers.dev/mcp` using Streamable HTTP with OAuth. In the hosted TraceYard UI, open **Agents** at `/agents` and choose the client setup instructions. **Agents** is the current workspace page; “connection” may describe OAuth state, but it is not the current navigation label.
+The hosted server is available at `https://traceyard.pilotsaviour229.workers.dev/mcp` using Streamable HTTP with OAuth. In the hosted TraceYard UI, open **Agents** at `/agents`, choose **Copy setup request** and paste it into your agent. The agent adds the hosted server and stops when you need to sign in or allow a repository. **Agents** is the current workspace page; “connection” may describe OAuth state, but it is not the current navigation label.
 
 Hosted MCP exposes a different tool set from local MCP:
 
@@ -35,7 +35,7 @@ For an exact Pytest run, include `mode: "execute"`, `testPath`, the failing full
 
 After `verify`, poll hosted `inspect` with `section: "verification"` and the verification ID. The result references both evidence sets. Hosted `investigate`/`verify` apply to the recorded test and conditions, not to application-wide correctness. The verification also carries `evidence`, the same versioned envelope, and its compact `claim` survives shortening. Hosted claims are `HOSTED_UNATTESTED` and `FOCUSED`: they bind the exact candidate commit, but the runner that reported them is not yet attested, so `FOCUSED_PASS` is not a merge approval. `FOCUSED_PASS` appears only when the verdict is `PASSED`; every other verdict, including `REVIEW_TEST_CHANGES` and an incomplete comparison, is `INCONCLUSIVE` or `FAILED`.
 
-In Antigravity, copy the setup request from the **Agents** page, or add the MCP URL as `serverUrl` in the existing `mcpServers` configuration. Open **Customizations → Installed → MCP Servers** and select **Authenticate**.
+To add it by hand in Antigravity, put the MCP URL as `serverUrl` in the existing `mcpServers` configuration. Open **Customizations → Installed → MCP Servers** and select **Authenticate**.
 
 Hosted project approvals are account-wide for the agent, while each approval controls which repository it can access. Use the Agents access controls to remove an approval or disconnect the agent. POST requests return tool results; authenticated GET requests open a server-sent event stream with a heartbeat every 15 seconds.
 

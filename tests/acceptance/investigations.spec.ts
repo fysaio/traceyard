@@ -144,7 +144,7 @@ test("connected developer investigates, inspects bounded evidence and opens agen
   await expect(page.getByRole("heading", { name: "Verify a fix" })).toBeVisible();
   await page.getByRole("link", { name: "Agents", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Connect an agent" })).toBeVisible();
-  await expect(page.getByText("http://localhost:5173/mcp", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Copy setup request" })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 test("a CI link prefills the exact Pytest case in its connected repository", async ({ page }) => {
@@ -442,8 +442,8 @@ test("a new account can open agent setup before choosing a repository", async ({
   await expect(page.getByRole("alert")).toHaveCount(0);
   await page.getByRole("link", { name: "Agents" }).click();
   await expect(page.getByRole("heading", { name: "Connect an agent" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Copy URL" })).toBeVisible();
-  await expect(page.getByRole("status")).toContainText("What happens next");
+  await expect(page.getByRole("button", { name: "Copy setup request" })).toBeVisible();
+  await page.getByText("Read the request").click();
   await expect(page.getByRole("link", { name: "Review access" })).toHaveAttribute(
     "href",
     "#agent-access",

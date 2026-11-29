@@ -20,11 +20,16 @@ interface Grant {
   revoked_at: string | null;
 }
 
-const CLIENTS = [
-  ["chatgpt", "ChatGPT"],
-  ["antigravity", "Antigravity"],
-  ["other", "Other client"],
-] as const;
+const setupRequest = (endpoint: string) =>
+  `Set up Traceyard for me. Do the steps yourself and only stop when something needs my approval.
+
+1. Add a remote MCP server named traceyard to your own MCP settings. It uses Streamable HTTP with OAuth at ${endpoint}. In Antigravity, set serverUrl in ~/.gemini/config/mcp_config.json (under USERPROFILE on Windows). In other clients, use their own way of adding a remote server. Keep every existing server and setting.
+2. This is a hosted server. Do not install a package, clone a repository or start a local server.
+3. Start sign-in. Give me the link or the exact button to press, and wait. I will complete sign-in and consent myself.
+4. Call the inspect tool with section "capabilities". If it returns PROJECT_ACCESS_REQUIRED, give me the link, wait, then call it again. If it returns PROJECT_SELECTION_REQUIRED, ask me which project.
+5. Tell me which repository you can reach and which Traceyard tools are available.
+
+If you cannot add the server yourself, say so and give me the shortest steps to add it.`;
 
 const SCOPES: Record<string, string> = {
   "investigations:read": "Read evidence",
@@ -34,11 +39,10 @@ const SCOPES: Record<string, string> = {
 export function AgentsPage() {
   const { projectId, projects } = useWorkspace(),
     cache = useQueryClient();
-  const [client, setClient] = useState<(typeof CLIENTS)[number][0]>("chatgpt"),
-    [revokeTarget, setRevokeTarget] = useState<Grant | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState<Grant | null>(null);
   const project = projects.find((p) => p.id === projectId),
     endpoint = window.location.origin + "/mcp";
-  const antigravitySetup = `Add a remote MCP server named traceyard to my Antigravity global MCP configuration. Use serverUrl ${endpoint}. Preserve every existing server and setting. The configuration is at ~/.gemini/config/mcp_config.json (under USERPROFILE on Windows). Save the configuration, then tell me how to reload the server and click Authenticate in Customizations > Installed > MCP Servers. Traceyard connects the account first. When I need a repository, show the Traceyard link where I can allow access to that project. Let me complete browser consent and any authorization-code entry myself.`;
+  const setup = setupRequest(endpoint);
   const grants = useQuery({
     queryKey: ["agent-connections", projectId],
     queryFn: () => integrationRequest<{ items: Grant[] }>(projectId, "agent-connections"),
@@ -75,70 +79,20 @@ export function AgentsPage() {
             </a>
           </div>
           <p className="muted">
-            This connection starts at Traceyard, then you explicitly allow it to use the selected
-            repository. Access is never broadened to your other repositories automatically.
+            Copy the setup request and paste it into your agent. It connects to the hosted server
+            and tells you when to sign in and allow a repository.
           </p>
-          <div className="segmented" role="group" aria-label="Coding agent">
-            {CLIENTS.map(([value, label]) => (
-              <button
-                type="button"
-                key={value}
-                aria-pressed={client === value}
-                onClick={() => setClient(value)}
-              >
-                {label}
-              </button>
-            ))}
+          <div>
+            <CopyButton value={setup} label="Copy setup request" />
           </div>
-          <div className="inline-field">
-            <code className="endpoint">{endpoint}</code>
-            <CopyButton value={endpoint} label="Copy URL" />
-          </div>
-          {client === "chatgpt" ? (
-            <ol className="steps">
-              <li>
-                In ChatGPT, open the area for connecting a remote MCP server.
-              </li>
-              <li>
-                Name it <strong>Traceyard</strong>, paste the URL and choose <strong>OAuth</strong>.
-              </li>
-              <li>
-                Finish signing in. Select <strong>@Traceyard</strong> and ask it to look at your
-                repository. It sends a link when it needs access to a project.
-              </li>
-            </ol>
-          ) : client === "antigravity" ? (
-            <>
-              <ol className="steps">
-                <li>Copy the setup request below and paste it into Antigravity.</li>
-                <li>
-                  Open <strong>Customizations → Installed → MCP Servers</strong> and choose{" "}
-                  <strong>Authenticate</strong> for Traceyard.
-                </li>
-                <li>Finish signing in. If asked, paste the callback code into Antigravity.</li>
-              </ol>
-              <div>
-                <CopyButton value={antigravitySetup} label="Copy setup request" />
-              </div>
-            </>
-          ) : (
-            <ol className="steps">
-              <li>Add a remote HTTP MCP server with the URL above.</li>
-              <li>Choose OAuth and finish signing in. Allow a project when asked.</li>
-              <li>
-                Ask your agent to call <code>inspect</code> with <code>section: capabilities</code>{" "}
-                first.
-              </li>
-            </ol>
-          )}
-          <div className="notice" role="status">
-            <strong>What happens next</strong>
-            <p>
-              OAuth signs the client in first. Traceyard then asks for access to this repository,
-              not your whole account. You can review or revoke that access below.
-            </p>
-            <p className="muted">No API key is needed. Your client must support remote MCP with OAuth.</p>
-          </div>
+          <details>
+            <summary>Read the request</summary>
+            <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{setup}</p>
+          </details>
+          <p className="muted">
+            No API key or local install is needed. Your agent needs remote MCP with OAuth. Only you
+            can approve access, and you can revoke it below.
+          </p>
         </section>
 
         {project && (
