@@ -1,12 +1,17 @@
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { matchTestPath } from "../../core/src/ci-link.mjs";
 import { validPytestCase } from "../../core/src/pytest.mjs";
+import { ensureCommit } from "../../core/src/worktree.mjs";
 import { BlockedError, UsageError } from "./errors.mjs";
 import {
   changedFiles,
+  changedThroughLinks,
+  filesAtCommit,
   githubRepository,
   headCommit,
+  onFirstParentLine,
   showFile,
   hasUncommittedChanges,
   repositoryRoot,
@@ -23,7 +28,9 @@ import {
   checkVerdict,
   EXIT,
   exitCodeFor,
+  guardRecheckVerdict,
   guardVerdict,
+  receiptTest,
   reproVerdict,
   verifyVerdict,
 } from "./verdicts.mjs";
@@ -35,7 +42,7 @@ Usage:
   traceyard repro [test] [--at <sha> | --from <actions-url>]   Rerun the failing test at the exact commit
   traceyard check [test]                                       Run the test against your working tree
   traceyard verify [test] [--before <sha>] [--after <sha>]     Failed before, passes now, test untouched
-  traceyard guard [receipt]                                    Exit 0 only if HEAD has an intact FIXED receipt
+  traceyard guard [receipt] [--before <sha>]                   Rerun the receipt's test; exit 0 if it is still fixed at HEAD
   traceyard explain [evidence] [--failure <n>]                 The failure, where it happened, and the source there
   traceyard inspect [evidence] [--offset <n>] [--limit <n>]    Recent runs, or one run's full log in slices
   traceyard receipt [id]                                       Show the latest (or a given) receipt
@@ -82,7 +89,7 @@ const allowed = {
   repro: ["at", "from", "case"],
   check: ["case"],
   verify: ["before", "after", "case"],
-  guard: [],
+  guard: ["before"],
   explain: ["failure"],
   inspect: ["offset", "limit"],
   receipt: [],
@@ -362,6 +369,25 @@ const runOptions = (ctx) => ({
   cacheDir: cacheDirectory(ctx.env),
 });
 
+/**
+ * The one file at `commit` that a job log's failing test can mean. Anything
+ * else is an error, so a monorepo path is never guessed.
+ */
+async function testPathFromLog(root, commit, logPaths) {
+  const files = await filesAtCommit(root, commit);
+  const matches = logPaths.map((logPath) => ({ logPath, found: matchTestPath(logPath, files) }));
+  const candidates = [...new Set(matches.flatMap((match) => match.found))];
+  const missing = matches.filter((match) => !match.found.length).map((match) => match.logPath);
+  if (candidates.length === 1 && !missing.length) return candidates[0];
+  const list = (paths) =>
+    paths.slice(0, 8).join(", ") + (paths.length > 8 ? `, and ${paths.length - 8} more` : "");
+  const notFound = missing.length ? ` Not found at ${commit.slice(0, 12)}: ${list(missing)}.` : "";
+  if (!candidates.length) throw new UsageError(`${notFound.trim()} Pass the test path.`);
+  throw new UsageError(
+    `The job log can mean more than one test file. Pick one: ${list(candidates)}.${notFound}`,
+  );
+}
+
 async function repro(ctx) {
   const { values, root } = ctx;
   if (values.at && values.from) throw new UsageError("Pass either --at or --from, not both.");
@@ -378,19 +404,29 @@ async function repro(ctx) {
     commit = link.commit;
     if (link.mergeCommit)
       warnings.push("CI tested the pull request merge commit, not the branch head.");
-    if (!testPath) {
-      if (link.failingTests.length === 1) testPath = link.failingTests[0];
-      else if (link.failingTests.length > 1)
-        throw new UsageError(
-          `This job has ${link.failingTests.length} failing test files. Pick one: ${link.failingTests.slice(0, 8).join(", ")}`,
-        );
-      else
-        throw new UsageError("No failing test file was found in the job log. Pass the test path.");
-    }
-    if (!(await resolveCommit(root, commit)) && !values.fetch)
+    if (!testPath && link.unreadableFailures.length)
       throw new UsageError(
-        `The commit CI tested (${commit}) isn't in this clone. Pass --fetch to download it.`,
+        `The job log has a failure Traceyard can't read as a test path: ${link.unreadableFailures[0]} Pass the test path.`,
       );
+    if (!testPath && !link.failingTests.length)
+      throw new UsageError("No failing test file was found in the job log. Pass the test path.");
+    if (!(await resolveCommit(root, commit))) {
+      if (!values.fetch)
+        throw new UsageError(
+          `The commit CI tested (${commit}) isn't in this clone. Pass --fetch to download it.`,
+        );
+      if (!testPath)
+        await ensureCommit(root, commit, { fetch: true }).catch((error) => {
+          throw new BlockedError(error.message);
+        });
+    }
+    if (!testPath) {
+      testPath = await testPathFromLog(root, commit, link.failingTests);
+      if (!link.failingTests.includes(testPath))
+        warnings.push(
+          `The job log says ${link.failingTests[0]}; using ${testPath}, the only matching file at that commit.`,
+        );
+    }
   } else {
     commit = await commitArgument(root, values.at ?? "HEAD", "--at", values.fetch);
   }
@@ -486,6 +522,32 @@ async function check(ctx) {
   };
 }
 
+/** Run the test at both commits and judge the pair. Shared by verify and guard. */
+async function compare(ctx, { before, after, test, fresh = ctx.values.fresh }) {
+  const { values, root } = ctx;
+  const run = (commit) =>
+    runTest({
+      ...runOptions(ctx),
+      fresh,
+      commit,
+      testPath: test.path,
+      testCase: test.case ?? undefined,
+    });
+  const baseline = await run(before);
+  const candidate = baseline.status === "FAILED" ? await run(after) : null;
+  const files = candidate ? await changedFiles(root, before, after) : [];
+  const verdict = verifyVerdict({
+    baseline,
+    candidate: candidate ?? baseline,
+    testPath: test.path,
+    changedFiles: files,
+    linked: candidate ? await changedThroughLinks(root, before, after, files) : [],
+  });
+  const runs = [publicRun("baseline", baseline, values, root)];
+  if (candidate) runs.push(publicRun("candidate", candidate, values, root));
+  return { baseline, candidate, verdict, runs };
+}
+
 async function verify(ctx) {
   const { values, root } = ctx;
   const test = await defaultTest(ctx);
@@ -504,26 +566,11 @@ async function verify(ctx) {
     warnings.push(
       "Verified the last commit (HEAD). Commit your changes first if they are part of the fix.",
     );
-  const testCase = test.case ?? undefined;
-  const baseline = await runTest({
-    ...runOptions(ctx),
-    commit: before,
-    testPath: test.path,
-    testCase,
+  const { baseline, candidate, verdict, runs } = await compare(ctx, {
+    before,
+    after,
+    test,
   });
-  const candidate =
-    baseline.status === "FAILED"
-      ? await runTest({ ...runOptions(ctx), commit: after, testPath: test.path, testCase })
-      : null;
-  const files = candidate ? await changedFiles(root, before, after) : [];
-  const verdict = verifyVerdict({
-    baseline,
-    candidate: candidate ?? baseline,
-    testPath: test.path,
-    changedFiles: files,
-  });
-  const runs = [publicRun("baseline", baseline, values, root)];
-  if (candidate) runs.push(publicRun("candidate", candidate, values, root));
   const repository = await githubRepository(root);
   const evidenceEnvelope = verifyEnvelope({
     baseline,
@@ -600,30 +647,59 @@ async function receipt(ctx) {
 }
 
 /**
- * A merge gate: passes only when HEAD is the fix commit of an intact FIXED
- * receipt. Use it in a pre-push hook or as the last step an agent runs.
+ * Reruns the receipt's test and passes only if that run is FIXED. A receipt is
+ * a file anyone with write access can rewrite, digest included, so it only
+ * says which test and failing commit to try. Both commits are run fresh,
+ * ignoring cached results. The failing commit must be on HEAD's first-parent
+ * line unless the caller names it with --before. That narrows what a rewritten
+ * receipt can point at; it does not stop someone who can write commits.
+ * Use it in a pre-push hook or as an agent's last step.
  */
 async function guard(ctx) {
   const found = await readReceipt(ctx.stateDir, ctx.testInput);
   if (ctx.testInput && !found)
     throw new UsageError(`No receipt ${ctx.testInput} in .traceyard/receipts.`);
+  const pinned = ctx.values.before
+    ? await commitArgument(ctx.root, ctx.values.before, "--before", ctx.values.fetch)
+    : null;
   const head = await headCommit(ctx.root);
   const warnings = [];
   if (await hasUncommittedChanges(ctx.root))
     warnings.push("You have uncommitted changes. The guard checks the last commit (HEAD) only.");
-  const verdict = guardVerdict({
+  let verdict = guardVerdict({
     receipt: found?.receipt ?? null,
     intact: found?.intact ?? false,
     head,
+    id: found?.id,
   });
+  let runs = [];
+  let changedTests;
+  // Only a receipt that would pass is rechecked; nothing else can turn into FIXED.
+  if (verdict.verdict === "FIXED") {
+    const test = receiptTest(found.receipt);
+    const baseline = pinned ?? found.receipt.baseline.commit;
+    if (!pinned && !(await onFirstParentLine(ctx.root, baseline, head)))
+      verdict = {
+        verdict: "NEEDS_REVIEW",
+        summary: `The receipt's failing commit ${baseline.slice(0, 12)} is not on HEAD's first-parent line, so it can't be taken on the receipt's word.`,
+        next: "Check which commit really failed, then run `traceyard guard --before <sha>`.",
+      };
+    else {
+      const checked = await compare(ctx, { before: baseline, after: head, test, fresh: true });
+      runs = checked.runs;
+      changedTests = checked.verdict.changedTests;
+      verdict = guardRecheckVerdict({ recheck: checked.verdict, test, baseline, head });
+    }
+  }
   return {
     ...verdict,
-    test: found?.receipt.test ?? null,
-    runs: [],
+    test: found ? receiptTest(found.receipt) : null,
+    runs,
+    ...(changedTests ? { changedTests } : {}),
     ...(found
       ? {
           receipt: {
-            id: found.receipt.id,
+            id: found.id,
             path: relative(ctx.root, found.jsonPath).split("\\").join("/"),
             markdownPath: relative(ctx.root, found.jsonPath.replace(/\.json$/, ".md"))
               .split("\\")
@@ -832,7 +908,7 @@ const handlers = {
   repro: remembering(repro),
   check: remembering(check),
   verify: remembering(verify),
-  guard,
+  guard: remembering(guard),
   explain,
   inspect,
   receipt,

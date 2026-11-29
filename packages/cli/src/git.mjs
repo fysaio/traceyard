@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { realpath } from "node:fs/promises";
+import { posix } from "node:path";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
@@ -35,10 +36,12 @@ export async function resolveCommit(repo, ref) {
 
 /** Files that differ between two commits, as repository-relative paths. */
 export async function changedFiles(repo, from, to) {
-  const out = await git(repo, ["diff", "--name-only", "--no-renames", from, to], {
+  // -z keeps names as they are. Without it Git quotes and escapes non-ASCII
+  // names, and a quoted path matches none of the test-input rules.
+  const out = await git(repo, ["diff", "--name-only", "--no-renames", "-z", from, to], {
     timeoutMs: 60000,
   });
-  return out ? out.split("\n").filter(Boolean) : [];
+  return out.split("\0").filter(Boolean);
 }
 
 /** True when tracked files have uncommitted changes. Untracked files are ignored. */
@@ -152,3 +155,95 @@ export async function worktreeSnapshot(repo) {
 export const worktreeChanged = (before, after) =>
   before.tracked !== after.tracked ||
   [...before.untracked].some(([path, id]) => after.untracked.get(path) !== id);
+
+/** Every file tracked at a commit, as repository-relative paths. */
+export async function filesAtCommit(repo, commit) {
+  const out = await gitBuffer(repo, ["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit]);
+  return out.toString("utf8").split("\0").filter(Boolean);
+}
+
+/**
+ * True when `ancestor` is on `commit`'s own line of history (first parents
+ * only). A commit that arrived through a merge doesn't count: a merge can
+ * bring in a side commit without taking any of its files.
+ */
+export async function onFirstParentLine(repo, ancestor, commit) {
+  try {
+    const line = await gitBuffer(repo, ["rev-list", "--first-parent", commit, "--"]);
+    return line.toString("utf8").split("\n").includes(ancestor);
+  } catch {
+    return false;
+  }
+}
+
+/** Symlinks tracked at a commit, as `path -> target text`. */
+async function symlinksAtCommit(repo, commit) {
+  const out = await gitBuffer(repo, ["ls-tree", "-r", "-z", "--full-tree", commit]);
+  const links = new Map();
+  for (const entry of out.toString("utf8").split("\0")) {
+    const match = entry.match(/^120000 blob ([0-9a-f]+)\t([\s\S]+)$/);
+    if (match)
+      links.set(match[2], (await gitBuffer(repo, ["cat-file", "blob", match[1]])).toString("utf8"));
+  }
+  return links;
+}
+
+/**
+ * Every repository path read when opening `link`: each link passed through,
+ * including linked folders partway along a target, and the final path. Targets
+ * outside the repository end the walk.
+ */
+function pathsBehind(link, links) {
+  const seen = [];
+  let done = link.split("/").slice(0, -1);
+  let rest = [link.split("/").at(-1)];
+  // The limit stops link cycles.
+  for (let hops = 0; rest.length;) {
+    const part = rest.shift();
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (!done.length) return seen;
+      done.pop();
+      continue;
+    }
+    const path = [...done, part].join("/");
+    const target = links.get(path);
+    if (target === undefined) {
+      done.push(part);
+      continue;
+    }
+    seen.push(path);
+    if (posix.isAbsolute(target) || ++hops > 40) return seen;
+    rest = [...target.split("/"), ...rest];
+  }
+  seen.push(done.join("/"));
+  return seen;
+}
+
+/**
+ * Symlinks that lead to something changed between two commits although the link
+ * itself did not. A config or test file that is a link can be rewritten this
+ * way without its own name appearing in the diff.
+ */
+export async function changedThroughLinks(repo, from, to, changed) {
+  const maps = [await symlinksAtCommit(repo, from), await symlinksAtCommit(repo, to)];
+  const touched = new Set(changed);
+  const reached = (link, path) =>
+    path !== link &&
+    (path === ""
+      ? touched.size > 0
+      : [...touched].some((f) => f === path || f.startsWith(path + "/")));
+  const found = [];
+  // Repeat so a linked file inside a linked folder is followed to its end.
+  for (let added = true; added;) {
+    added = false;
+    for (const links of maps)
+      for (const link of links.keys())
+        if (!touched.has(link) && pathsBehind(link, links).some((path) => reached(link, path))) {
+          touched.add(link);
+          found.push(link);
+          added = true;
+        }
+  }
+  return found;
+}

@@ -1,5 +1,6 @@
 // Verdicts and exit codes for every command. Pure functions, so the rules are
 // easy to read and test. Exit codes are part of the public contract (docs/CLI.md).
+import { validPytestCase } from "../../core/src/pytest.mjs";
 import { isTestInput, runnerConfigChange } from "../../core/src/test-inputs.mjs";
 
 export const EXIT = {
@@ -85,12 +86,14 @@ export function checkVerdict(run, testPath) {
  * hosted verification: a pass only counts as FIXED when the failure reproduced,
  * the same test passed, nothing was skipped away and no test inputs changed.
  */
-export function verifyVerdict({ baseline, candidate, testPath, changedFiles }) {
+export function verifyVerdict({ baseline, candidate, testPath, changedFiles, linked = [] }) {
   // A changed test script or runner config changes how the test runs even when
   // no file matched the path rules, so it counts as a changed test input.
   const changedTests = [
     ...new Set([
       ...changedFiles.filter(isTestInput),
+      // A link can stand for a folder, such as `tests` pointing somewhere else.
+      ...linked.filter((link) => isTestInput(link) || isTestInput(link + "/x")),
       ...runnerConfigChange(baseline, candidate, baseline.runner?.directory, changedFiles).changed,
     ]),
   ];
@@ -149,56 +152,103 @@ export function verifyVerdict({ baseline, candidate, testPath, changedFiles }) {
   );
 }
 
+const sha = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const isSha = (value) => typeof value === "string" && sha.test(value);
+
 /**
- * The merge gate. FIXED only for an intact receipt whose verdict is FIXED and
- * whose fix commit is exactly HEAD; anything else keeps the claim unproven.
+ * The test a receipt names, or null when it isn't a plain repository path and
+ * case. Receipts are untrusted files: these values reach the test runner and
+ * the output, so control characters are refused too.
  */
-export function guardVerdict({ receipt, intact, head }) {
+export function receiptTest(receipt) {
+  const { path, case: testCase = null } = receipt?.test ?? {};
+  if (
+    typeof path !== "string" ||
+    !path ||
+    path.length > 240 ||
+    /\p{Cc}/u.test(path) ||
+    path.startsWith("/") ||
+    path.startsWith("-") ||
+    path.includes("\\") ||
+    path.split("/").includes("..") ||
+    (testCase !== null && !validPytestCase(testCase))
+  )
+    return null;
+  return { path, case: testCase };
+}
+
+/**
+ * Whether a receipt is worth rechecking: intact, FIXED, well formed and for
+ * exactly HEAD. This reads only the receipt, which proves nothing by itself, so
+ * a FIXED answer here must still pass `guardRecheckVerdict`. `id` is the
+ * receipt's file name; no text from inside the receipt is repeated.
+ */
+export function guardVerdict({ receipt, intact, head, id = "this receipt" }) {
   const verify = "Run `traceyard verify` on the fix commit, then run `traceyard guard` again.";
+  const answer = (verdict, summary, next = verify) => ({ verdict, summary, next });
   if (!receipt)
-    return {
-      verdict: "UNVERIFIED",
-      summary: "No receipt yet, so nothing proves this commit fixes a failing test.",
-      next: "Run `traceyard repro <test>` on the failing commit, fix the code, commit, then `traceyard verify`.",
-    };
+    return answer(
+      "UNVERIFIED",
+      "No receipt yet, so nothing proves this commit fixes a failing test.",
+      "Run `traceyard repro <test>` on the failing commit, fix the code, commit, then `traceyard verify`.",
+    );
   if (!intact)
-    return {
-      verdict: "NEEDS_REVIEW",
-      summary: `Receipt ${receipt.id} was edited after it was written; its digest doesn't match.`,
-      next: verify,
-    };
-  if (receipt.verdict !== "FIXED")
-    return {
-      verdict: receipt.verdict === "NEEDS_REVIEW" ? "NEEDS_REVIEW" : "UNVERIFIED",
-      summary: `The latest receipt (${receipt.id}) says ${receipt.verdict}, not FIXED: ${receipt.summary}`,
-      next:
-        receipt.verdict === "NEEDS_REVIEW"
-          ? "A person should review the changed test files before this merges."
-          : verify,
-    };
+    return answer(
+      "NEEDS_REVIEW",
+      `Receipt ${id} was edited after it was written; its digest doesn't match.`,
+    );
+  if (receipt.verdict === "NEEDS_REVIEW")
+    return answer(
+      "NEEDS_REVIEW",
+      `Receipt ${id} says NEEDS_REVIEW, not FIXED: test inputs changed.`,
+      "A person should review the changed test files before this merges.",
+    );
+  if (receipt.verdict !== "FIXED") return answer("UNVERIFIED", `Receipt ${id} does not say FIXED.`);
+  const commit = receipt.candidate?.commit;
+  if (!receiptTest(receipt) || !isSha(receipt.baseline?.commit) || !isSha(commit))
+    return answer("NEEDS_REVIEW", `Receipt ${id} doesn't name a usable test and commits.`);
   // Receipts written since the evidence envelope must agree with it. Older
-  // receipts have none and are judged on their verdict alone.
+  // receipts have none. Either way the tests are run again.
   const envelope = receipt.evidenceEnvelope;
   if (
     envelope &&
     (envelope.claim !== "FOCUSED_PASS" ||
       envelope.state !== "COMPLETED" ||
-      envelope.revision?.commit !== receipt.candidate?.commit)
+      envelope.revision?.commit !== commit)
   )
+    return answer(
+      "NEEDS_REVIEW",
+      `Receipt ${id} says FIXED, but its evidence does not claim a focused pass for its fix commit.`,
+    );
+  if (!head || commit !== head)
+    return answer(
+      "UNVERIFIED",
+      `Receipt ${id} is for ${short(commit)}, but HEAD is ${short(head)}. Commits after the receipt aren't verified.`,
+    );
+  return answer("FIXED", `Receipt ${id} is for HEAD ${short(head)}.`);
+}
+
+/**
+ * The guard's answer: the verdict from running both commits again. Only a fresh
+ * FIXED passes. The claim is about one test, never about merge safety.
+ */
+export function guardRecheckVerdict({ recheck, test, baseline, head }) {
+  const name = test.path + (test.case ? "::" + test.case : "");
+  if (recheck.verdict === "FIXED")
     return {
-      verdict: "NEEDS_REVIEW",
-      summary: `Receipt ${receipt.id} says FIXED, but its evidence claims ${envelope.claim ?? "nothing"} for ${short(envelope.revision?.commit)}.`,
-      next: verify,
+      verdict: "FIXED",
+      summary: `Rechecked: ${name} fails at ${short(baseline)} and passes at HEAD ${short(head)}, with no test files changed.`,
+      next: "This covers that one test only. Run the full suite and review the change before merging.",
     };
-  if (!head || receipt.candidate?.commit !== head)
-    return {
-      verdict: "UNVERIFIED",
-      summary: `Receipt ${receipt.id} proves ${short(receipt.candidate?.commit)}, but HEAD is ${short(head)}. Commits after the receipt aren't verified.`,
-      next: verify,
-    };
+  const verdict = ["NEEDS_REVIEW", "BLOCKED"].includes(recheck.verdict)
+    ? recheck.verdict
+    : "UNVERIFIED";
   return {
-    verdict: "FIXED",
-    summary: `HEAD ${short(head)} is proven: ${receipt.test.path} failed at ${short(receipt.baseline.commit)} and passes here, with no test files changed.`,
-    next: "Safe to open or merge the pull request. Attach the receipt.",
+    verdict,
+    summary: `The receipt says FIXED, but running it again gave ${recheck.verdict}: ${recheck.summary}`,
+    next:
+      verdict === "NEEDS_REVIEW"
+        ? "A person should review the changed test files before this merges."
+        : "Fix what the rerun found, commit, run `traceyard verify`, then `traceyard guard`.",
   };
 }

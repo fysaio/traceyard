@@ -10,3 +10,5 @@ export function readCheckoutRevision(
   repository: string,
 ): { commit: string; merge: boolean } | null;
 export function failingTestsFromLog(log: string): string[];
+export function unreadableFailuresInLog(log: string): string[];
+export function matchTestPath(logPath: string, files: readonly string[]): string[];

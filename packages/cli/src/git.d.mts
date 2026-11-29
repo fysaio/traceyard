@@ -18,3 +18,11 @@ export interface WorktreeSnapshot {
 }
 export function worktreeSnapshot(repo: string): Promise<WorktreeSnapshot>;
 export function worktreeChanged(before: WorktreeSnapshot, after: WorktreeSnapshot): boolean;
+export function filesAtCommit(repo: string, commit: string): Promise<string[]>;
+export function onFirstParentLine(repo: string, ancestor: string, commit: string): Promise<boolean>;
+export function changedThroughLinks(
+  repo: string,
+  from: string,
+  to: string,
+  changed: readonly string[],
+): Promise<string[]>;

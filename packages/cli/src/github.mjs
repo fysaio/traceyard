@@ -4,6 +4,7 @@ import {
   failingTestsFromLog,
   parseActionsUrl,
   readCheckoutRevision,
+  unreadableFailuresInLog,
 } from "../../core/src/ci-link.mjs";
 import { UsageError, BlockedError } from "./errors.mjs";
 
@@ -132,6 +133,7 @@ export async function resolveActionsLink(
     commit: checkout.commit,
     mergeCommit: checkout.merge,
     failingTests: failingTestsFromLog(log),
+    unreadableFailures: unreadableFailuresInLog(log),
     jobUrl: `https://github.com/${link.repository}/actions/runs/${link.runId}/job/${jobId}`,
   };
 }

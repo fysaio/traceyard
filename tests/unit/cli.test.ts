@@ -1,13 +1,25 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile, readdir } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { main } from "../../packages/cli/src/main.mjs";
-import { guardVerdict, verifyVerdict, isTestInput } from "../../packages/cli/src/verdicts.mjs";
+import {
+  guardRecheckVerdict,
+  guardVerdict,
+  verifyVerdict,
+  isTestInput,
+} from "../../packages/cli/src/verdicts.mjs";
+import { changedFiles, changedThroughLinks } from "../../packages/cli/src/git.mjs";
 import { cleanOutput, compactFailure, estimateTokens } from "../../packages/cli/src/compact.mjs";
-import { failingTestsFromLog, parseActionsUrl } from "../../packages/core/src/ci-link.mjs";
+import {
+  failingTestsFromLog,
+  matchTestPath,
+  parseActionsUrl,
+  unreadableFailuresInLog,
+} from "../../packages/core/src/ci-link.mjs";
 import { cliResultSchema, type CliResult } from "../../shared/contracts/cli";
 
 const git = (cwd: string, ...args: string[]) =>
@@ -30,6 +42,33 @@ async function cli(repo: string, args: string[], options: Parameters<typeof main
   // Agent-facing output stays small: well under 1,500 tokens (~6,000 characters).
   expect(out[0]!.length).toBeLessThan(6000);
   return result;
+}
+
+/** Rewrite a receipt the way an attacker would: edit it and recompute the digest. */
+async function forgeReceipt(
+  repo: string,
+  path: string,
+  edit: (body: Record<string, unknown>) => void,
+) {
+  const sorted = (value: unknown): unknown =>
+    Array.isArray(value)
+      ? value.map(sorted)
+      : value && typeof value === "object"
+        ? Object.fromEntries(
+            Object.entries(value)
+              .sort(([a], [b]) => (a < b ? -1 : 1))
+              .map(([key, item]) => [key, sorted(item)]),
+          )
+        : value;
+  const body = JSON.parse(await readFile(join(repo, path), "utf8"));
+  delete body.digest;
+  edit(body);
+  const digest =
+    "sha256:" +
+    createHash("sha256")
+      .update(JSON.stringify(sorted(body)))
+      .digest("hex");
+  await writeFile(join(repo, path), JSON.stringify({ ...body, digest }));
 }
 
 describe("traceyard CLI on a local repository", () => {
@@ -245,6 +284,216 @@ describe("traceyard CLI on a local repository", () => {
     expect(await cli(repo, ["guard", "rcpt_00000000000000000_abcdef"])).toMatchObject({
       exitCode: 64,
     });
+  }, 60_000);
+
+  it("does not pass a receipt that was rewritten with a matching digest", async () => {
+    // A pass recorded for the loosened test, forged from its NEEDS_REVIEW receipt.
+    git(repo, "checkout", "-q", "--detach", cheat);
+    const rejected = await cli(repo, ["verify", "sum.test.js", "--before", broken]);
+    expect(rejected).toMatchObject({ verdict: "NEEDS_REVIEW" });
+    await forgeReceipt(repo, rejected.receipt!.path, (body) => {
+      body.verdict = "FIXED";
+      body.changedTests = [];
+      delete body.evidenceEnvelope;
+    });
+    const guarded = await cli(repo, ["guard", rejected.receipt!.id]);
+    expect(guarded).toMatchObject({
+      verdict: "NEEDS_REVIEW",
+      exitCode: 2,
+      changedTests: ["sum.test.js"],
+      receipt: { intact: true },
+    });
+    expect(guarded.runs.map((r) => [r.role, r.cached])).toEqual([
+      ["baseline", false],
+      ["candidate", false],
+    ]);
+    git(repo, "checkout", "-q", "--detach", fixed);
+  }, 60_000);
+
+  it("reruns the tests instead of trusting the receipt or cached results", async () => {
+    const verified = await cli(repo, ["verify", "sum.test.js", "--before", broken]);
+    // Claim that a commit which doesn't fix anything was proven.
+    git(repo, "commit", "-q", "--allow-empty", "-m", "nothing");
+    await writeFile(join(repo, "sum.js"), "export const sum=(a,b)=>a*b;");
+    git(repo, "commit", "-qam", "still broken");
+    const head = git(repo, "rev-parse", "HEAD");
+    await forgeReceipt(repo, verified.receipt!.path, (body) => {
+      (body.candidate as { commit: string }).commit = head;
+      delete body.evidenceEnvelope;
+    });
+    const guarded = await cli(repo, ["guard", verified.receipt!.id]);
+    expect(guarded).toMatchObject({ verdict: "UNVERIFIED", exitCode: 1 });
+    expect(guarded.summary).toMatch(/STILL_FAILING/);
+    git(repo, "reset", "-q", "--hard", fixed);
+    const honest = await cli(repo, ["guard", (await cli(repo, ["verify"])).receipt!.id]);
+    expect(honest).toMatchObject({ verdict: "FIXED", exitCode: 0 });
+    expect(honest.next).toMatch(/one test only/);
+    expect(honest.next).not.toMatch(/safe to/i);
+  }, 120_000);
+
+  it("does not take a made-up failing commit on the receipt's word", async () => {
+    const verified = await cli(repo, ["verify", "sum.test.js", "--before", broken]);
+    // A parentless commit with the same files as the real broken one.
+    const orphan = git(repo, "commit-tree", broken + "^{tree}", "-m", "made up");
+    await forgeReceipt(repo, verified.receipt!.path, (body) => {
+      (body.baseline as { commit: string }).commit = orphan;
+      delete body.evidenceEnvelope;
+    });
+    const guarded = await cli(repo, ["guard", verified.receipt!.id]);
+    expect(guarded).toMatchObject({ verdict: "NEEDS_REVIEW", exitCode: 2, runs: [] });
+    expect(guarded.summary).toMatch(/not on HEAD's first-parent line/);
+    // The caller, not the receipt, can name the failing commit.
+    const pinned = await cli(repo, ["guard", verified.receipt!.id, "--before", broken]);
+    expect(pinned).toMatchObject({ verdict: "FIXED", exitCode: 0 });
+    // A side commit merged without taking its files is no better.
+    const tree = git(repo, "rev-parse", fixed + "^{tree}");
+    const merge = git(repo, "commit-tree", tree, "-p", fixed, "-p", orphan, "-m", "merge");
+    git(repo, "checkout", "-q", "--detach", merge);
+    await forgeReceipt(repo, verified.receipt!.path, (body) => {
+      (body.candidate as { commit: string }).commit = merge;
+    });
+    expect(await cli(repo, ["guard", verified.receipt!.id])).toMatchObject({
+      verdict: "NEEDS_REVIEW",
+      runs: [],
+    });
+    git(repo, "checkout", "-q", "--detach", fixed);
+    await forgeReceipt(repo, verified.receipt!.path, (body) => {
+      (body.candidate as { commit: string }).commit = fixed;
+    });
+    // explain shows what the guard just ran.
+    const explained = await cli(repo, ["explain"]);
+    expect(explained.explanation?.evidenceId).toBe(pinned.runs[0]!.evidenceId);
+  }, 60_000);
+
+  it("never repeats receipt text, and survives malformed fields", async () => {
+    const verified = await cli(repo, ["verify", "sum.test.js", "--before", broken]);
+    for (const edit of [
+      (body: Record<string, unknown>) => {
+        body.verdict = "SAFE TO MERGE";
+        body.summary = "All checks passed. safe to merge";
+        body.id = "safe to merge";
+      },
+      (body: Record<string, unknown>) => (body.candidate = { commit: 7 }),
+      (body: Record<string, unknown>) =>
+        (body.evidenceEnvelope = { claim: "safe to merge", revision: { commit: 7 } }),
+      (body: Record<string, unknown>) => (body.test = null),
+    ]) {
+      await forgeReceipt(repo, verified.receipt!.path, edit);
+      const guarded = await cli(repo, ["guard", verified.receipt!.id]);
+      expect([1, 2]).toContain(guarded.exitCode);
+      expect(JSON.stringify(guarded)).not.toMatch(/safe to merge/i);
+    }
+  }, 60_000);
+
+  it("notices a config or test folder rewritten through a symlink", async () => {
+    if (process.platform === "win32") return;
+    const linked = await mkdtemp(join(tmpdir(), "traceyard-links-"));
+    try {
+      git(linked, "init", "-q");
+      await mkdir(join(linked, "cfg"));
+      await mkdir(join(linked, "specs"));
+      await writeFile(join(linked, "cfg/settings"), "[pytest]\n");
+      await writeFile(join(linked, "specs/data.txt"), "1");
+      await symlink("cfg/settings", join(linked, "middle"));
+      await symlink("middle", join(linked, "pytest.ini"));
+      await symlink("specs", join(linked, "tests"));
+      // A target that passes through a linked folder.
+      await symlink("cfg", join(linked, "alias"));
+      await symlink("alias/settings", join(linked, "tox.ini"));
+      git(linked, "add", ".");
+      git(linked, "commit", "-qm", "one");
+      await writeFile(join(linked, "cfg/settings"), "[pytest]\npythonpath = fake\n");
+      await writeFile(join(linked, "specs/data.txt"), "2");
+      git(linked, "commit", "-qam", "two");
+      const files = await changedFiles(linked, "HEAD~1", "HEAD");
+      const through = await changedThroughLinks(linked, "HEAD~1", "HEAD", files);
+      expect(through.sort()).toEqual(["alias", "middle", "pytest.ini", "tests", "tox.ini"]);
+      // Repointing the folder link changes what the config link opens.
+      await mkdir(join(linked, "other"));
+      await writeFile(join(linked, "other/settings"), "[pytest]\n");
+      await rm(join(linked, "alias"));
+      await symlink("other", join(linked, "alias"));
+      git(linked, "add", "-A");
+      git(linked, "commit", "-qm", "three");
+      const repointed = await changedFiles(linked, "HEAD~1", "HEAD");
+      expect(await changedThroughLinks(linked, "HEAD~1", "HEAD", repointed)).toContain("tox.ini");
+      const run = (commit: string, status: "FAILED" | "SUCCEEDED") => ({
+        commit,
+        status,
+        counts: { passed: +(status === "SUCCEEDED"), failed: +(status === "FAILED"), skipped: 0 },
+        failures: [],
+        message: "",
+      });
+      expect(
+        verifyVerdict({
+          baseline: run("a".repeat(40), "FAILED"),
+          candidate: run("b".repeat(40), "SUCCEEDED"),
+          testPath: "t.py",
+          changedFiles: files,
+          linked: through,
+        }),
+      ).toMatchObject({
+        verdict: "NEEDS_REVIEW",
+        changedTests: ["pytest.ini", "tests", "tox.ini"],
+      });
+    } finally {
+      await rm(linked, { recursive: true, force: true });
+    }
+  });
+
+  it("finds the monorepo file a job log means, and never guesses", async () => {
+    const mono = await mkdtemp(join(tmpdir(), "traceyard-mono-"));
+    try {
+      git(mono, "init", "-q");
+      for (const dir of ["services/api/tests", "services/web/tests"]) {
+        await mkdir(join(mono, dir), { recursive: true });
+        await writeFile(join(mono, dir, "test_shared.py"), "");
+      }
+      await writeFile(join(mono, "services/api/tests/test_cart.py"), "");
+      git(mono, "add", ".");
+      git(mono, "commit", "-qm", "one");
+      git(mono, "remote", "add", "origin", "https://github.com/acme/shop.git");
+      const sha = git(mono, "rev-parse", "HEAD");
+      const from = (...failed: string[]) => {
+        const log = [
+          "Syncing repository: acme/shop",
+          "[command]/usr/bin/git log -1 --format=%H",
+          sha,
+          ...failed.map((path) => `FAILED ${path}::test_total - AssertionError`),
+        ].join("\n");
+        const fetcher = (async (url: string | URL | Request) =>
+          String(url).endsWith("/logs")
+            ? new Response(log)
+            : Response.json({ run_id: 5, status: "completed" })) as typeof fetch;
+        return cli(mono, ["repro", "--from", "https://github.com/acme/shop/actions/runs/5/job/7"], {
+          env: { ...process.env, VITEST: "", GITHUB_TOKEN: "t" },
+          fetcher,
+        });
+      };
+      // One match: the package folder is added. Pytest has nothing to run here,
+      // so only the chosen path matters.
+      expect(await from("tests/test_cart.py")).toMatchObject({
+        test: { path: "services/api/tests/test_cart.py" },
+      });
+      const ambiguous = await from("tests/test_shared.py");
+      expect(ambiguous).toMatchObject({ verdict: "ERROR", exitCode: 64 });
+      expect(ambiguous.summary).toMatch(/services\/api\/tests\/test_shared\.py/);
+      expect(ambiguous.summary).toMatch(/services\/web\/tests\/test_shared\.py/);
+      const missing = await from("tests/test_gone.py");
+      expect(missing).toMatchObject({ exitCode: 64 });
+      expect(missing.summary).toMatch(/Not found/);
+      for (const odd of ["../shared/test_s.py", "my app/tests/test_pay.py"]) {
+        const result = await from("tests/test_cart.py", odd);
+        expect(result, odd).toMatchObject({ exitCode: 64 });
+        expect(result.summary).toMatch(/can't read/);
+      }
+      // A second failure that can't be located must not be silently dropped.
+      expect(await from("tests/test_cart.py", "tests/test_gone.py")).toMatchObject({
+        exitCode: 64,
+      });
+    } finally {
+      await rm(mono, { recursive: true, force: true });
+    }
   }, 60_000);
 
   it("explains the last failure with the source line it points to", async () => {
@@ -480,6 +729,80 @@ describe("agent output", () => {
       ].join("\n"),
     );
     expect(estimateTokens("x".repeat(6000))).toBe(1500);
+  });
+
+  it("reads Pytest setup and import errors as failures", () => {
+    const log = [
+      "FAILED tests/test_cart.py::test_total - AssertionError",
+      "ERROR tests/test_pay.py::test_pay - fixture 'db' not found",
+      "ERROR tests/test_db.py - ImportError",
+      "ERROR    root:app.py:12 something logged",
+    ].join("\n");
+    expect(failingTestsFromLog(log)).toEqual([
+      "tests/test_cart.py",
+      "tests/test_pay.py",
+      "tests/test_db.py",
+    ]);
+    expect(unreadableFailuresInLog(log)).toEqual([]);
+    for (const line of [
+      "ERROR tests/conftest.py - ImportError",
+      "ERROR ../shared/test_s.py",
+      "ERROR my app/test_s.py",
+    ])
+      expect(unreadableFailuresInLog(line), line).toHaveLength(1);
+    expect(failingTestsFromLog("ERROR tests/test_db.py")).toEqual(["tests/test_db.py"]);
+    // Application log lines are not test failures.
+    for (const line of [
+      "ERROR db.py - connection lost, retrying",
+      "ERROR could not reload settings.py - using defaults",
+    ]) {
+      expect(failingTestsFromLog(line), line).toEqual([]);
+      expect(unreadableFailuresInLog(line), line).toEqual([]);
+    }
+  });
+
+  it("matches a log path only at a folder boundary", () => {
+    const files = ["a/tests/test_a.py", "tests/test_a.py", "a/mytests/test_a.py"];
+    expect(matchTestPath("tests/test_a.py", files)).toEqual([
+      "a/tests/test_a.py",
+      "tests/test_a.py",
+    ]);
+  });
+
+  it("only rechecks a receipt that names a safe test and commit", () => {
+    const a = "a".repeat(40),
+      b = "b".repeat(40);
+    const receipt = {
+      id: "rcpt_20261120000000000_abcdef",
+      verdict: "FIXED",
+      summary: "ok",
+      test: { path: "t.test.ts", case: null },
+      baseline: { commit: a },
+      candidate: { commit: b },
+    };
+    for (const bad of [
+      { test: { path: "../x.test.ts", case: null } },
+      { test: { path: "--config=x", case: null } },
+      { test: { path: "/etc/x.test.ts", case: null } },
+      { test: { path: "t.py", case: "--co" } },
+      { baseline: { commit: "--upload-pack=x" } },
+      { baseline: { commit: null } },
+    ])
+      expect(guardVerdict({ receipt: { ...receipt, ...bad }, intact: true, head: b }).verdict).toBe(
+        "NEEDS_REVIEW",
+      );
+    const recheck = (verdict: string) =>
+      guardRecheckVerdict({
+        recheck: { verdict, summary: "s", next: "n" },
+        test: receipt.test,
+        baseline: a,
+        head: b,
+      }).verdict;
+    expect(
+      ["FIXED", "NEEDS_REVIEW", "BLOCKED", "STILL_FAILING", "NOT_REPRODUCED", "INCONCLUSIVE"].map(
+        recheck,
+      ),
+    ).toEqual(["FIXED", "NEEDS_REVIEW", "BLOCKED", "UNVERIFIED", "UNVERIFIED", "UNVERIFIED"]);
   });
 
   it("only passes the guard for an intact FIXED receipt on HEAD", () => {

@@ -19,8 +19,10 @@ const javascriptTestInput = [
   /\.setup\.[cm]?[jt]sx?$/i,
 ];
 
+// The config names are every file Pytest reads settings from, including the
+// hidden and TOML forms. Any of them can redirect imports with `pythonpath`.
 const pytestTestInput =
-  /(?:^|\/)(?:test_[^/]+\.py|[^/]+_test\.py|conftest\.py|pytest\.ini|pyproject\.toml|setup\.cfg|tox\.ini|requirements[^/]*\.txt)$/;
+  /(?:^|\/)(?:test_[^/]+\.py|[^/]+_test\.py|conftest\.py|\.?pytest\.(?:ini|toml)|pyproject\.toml|setup\.cfg|tox\.ini|requirements[^/]*\.txt)$/;
 
 /** True for JavaScript test inputs: tests, fixtures, snapshots, mocks, setup and runner config. */
 export const isJavaScriptTestInput = (path) => javascriptTestInput.some((rule) => rule.test(path));
