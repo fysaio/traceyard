@@ -7,7 +7,7 @@ traceyard repro src/cart.test.ts --at 3f2c9e1   # fails at the commit CI tested
 traceyard check                                 # run it against your edits, as often as you like
 git commit -am "Fix cart rounding"
 traceyard verify                                # failed before, passes now, test untouched
-traceyard guard                                 # exit 0 only if HEAD is proven fixed
+traceyard guard                                 # rerun the test; exit 0 if still fixed at HEAD
 traceyard receipt                               # Markdown you can paste into the PR
 ```
 
@@ -25,6 +25,8 @@ Runs the test at an exact commit in a throwaway `git worktree`. Your working tre
 
 Traceyard remembers the test and commit, so `check` and `verify` can run without arguments afterwards.
 
+With `--from`, test paths in a job log are relative to the folder the runner started in. Traceyard looks for the file at the tested commit, so `tests/test_cart.py` can resolve to `services/api/tests/test_cart.py`. If more than one file could be meant, or a failing file can't be found, it stops and asks you for the path.
+
 ### `traceyard check [test]`
 
 Runs the test in your working tree, including uncommitted edits. This is the fast loop for each attempt at a fix. It never writes a receipt, because uncommitted code can't be pinned to a commit.
@@ -39,9 +41,15 @@ Runs the test at the failing commit (`--before`, default: the last reproduced co
 
 Each verify writes a receipt to `.traceyard/receipts/` as JSON and Markdown.
 
-### `traceyard guard [receipt]`
+### `traceyard guard [receipt] [--before <sha>]`
 
-A merge gate for scripts, hooks and agents. It passes (`FIXED`, exit 0) only when the newest receipt (or the one you name) is intact, says `FIXED`, and its fix commit is exactly `HEAD`. If there is no receipt, or commits were added after it, the verdict is `UNVERIFIED` (exit 1). An edited receipt or a `NEEDS_REVIEW` receipt gives `NEEDS_REVIEW` (exit 2). Uncommitted changes add a warning, because only `HEAD` is checked.
+A check for scripts, hooks and agents. It takes the newest receipt (or the one you name), and if that receipt is intact, says `FIXED` and its fix commit is exactly `HEAD`, it runs the verification again: the receipt's test at its failing commit and at `HEAD`, ignoring cached results, followed by the same rules `verify` uses. It passes (`FIXED`, exit 0) only when that fresh run is `FIXED`. The receipt is never proof by itself, because anyone who can edit the file can also recompute its digest. A guard therefore takes about as long as a `verify`.
+
+If there is no receipt, commits were added after it, or the rerun does not fix the test, the verdict is `UNVERIFIED` (exit 1). An edited receipt, a `NEEDS_REVIEW` receipt or changed test inputs give `NEEDS_REVIEW` (exit 2). A test that cannot run gives `BLOCKED` (exit 3). Uncommitted changes add a warning, because only `HEAD` is checked.
+
+The receipt's failing commit must be on `HEAD`'s first-parent line (the branch's own commits), otherwise the answer is `NEEDS_REVIEW`. That happens after a rebase, when the failing commit arrived through a merge, or when the failure was reproduced on a pull request merge commit. Check which commit really failed and pass it as `--before <sha>`, which replaces the receipt's value. The MCP `guard` tool has no such override.
+
+A pass covers one test. It says nothing about the rest of the suite or whether the change is safe to merge. The receipt still chooses the test and, without `--before`, which earlier commit counts as failing. Someone who can write commits can break the code in one and restore it in the next, or arrange the history so a made-up commit sits on that line, so test changes made before the failing commit are not seen. A reviewer should check both, and a hook that knows the failing commit should pass `--before`. The rerun happens on your machine, with your installed packages and tools, so it is not protection against someone who controls that environment. Use CI for that.
 
 ```bash
 # .git/hooks/pre-push
@@ -151,7 +159,7 @@ traceyard verify --json
   - CLI evidence is always `source: "LOCAL_PROVISIONAL"` and `scope: "FOCUSED"`: one selected test on this machine. `FOCUSED_PASS` is not proof that the whole suite passes or that a change is safe to merge.
   - `verify` reaches `FOCUSED_PASS` only for a `FIXED` verdict. Its checks are `reproduces-before`, `passes-after`, `distinct-commits`, `no-new-skips` and `test-inputs-unchanged`, so an `INCONCLUSIVE` claim names the rule that failed.
   - `check` fingerprints the working tree before and after the run. If a tracked file, or an untracked file that existed before, changes while the test runs, the state is `STALE`, the claim is `INCONCLUSIVE` and the verdict is `INCONCLUSIVE` (exit code 2). New untracked files, such as caches a test runner writes, don't count.
-  - Receipts store the envelope inside their digest. `guard` treats a `FIXED` receipt whose envelope doesn't claim `FOCUSED_PASS` for the same fix commit as `NEEDS_REVIEW`. Receipts written before the envelope existed are still accepted.
+  - Receipts store the envelope inside their digest, which catches accidental edits but is not a signature. `guard` reruns the test and also treats a `FIXED` receipt whose envelope doesn't claim `FOCUSED_PASS` for the same fix commit as `NEEDS_REVIEW`. Receipts written before the envelope existed are still accepted.
 - `dependencies` says how packages were made available:
   - `existing`: already installed.
   - `linked`: the commit has the same lockfile as your clone, so your `node_modules` was linked in.
@@ -184,7 +192,7 @@ Installed dependencies are cached per user, outside the repository: `~/.cache/tr
 | `reproduce` | `traceyard repro`   | Rerun the failing test at the exact commit, or at the commit a GitHub Actions job used. |
 | `check`     | `traceyard check`   | Run it against the working tree after each fix attempt.                                 |
 | `verify`    | `traceyard verify`  | Prove the committed fix and write a receipt.                                            |
-| `guard`     | `traceyard guard`   | Before claiming "fixed": `FIXED` only if HEAD has an intact FIXED receipt.              |
+| `guard`     | `traceyard guard`   | Before claiming "fixed": reruns the receipt's test; `FIXED` covers that test only.      |
 | `explain`   | `traceyard explain` | The first failure, the line it points to, and the source around it.                     |
 | `inspect`   | `traceyard inspect` | Recent runs and receipts, a run's full log in slices, or a receipt's Markdown.          |
 
@@ -224,4 +232,4 @@ For checkout development, replace `npx -y traceyard` with `node /path/to/traceya
 
 ### Token budget
 
-Every tool response is under 1,500 tokens. The tests check this on each call, and `node scripts/bench-cli.mjs` records it in [`docs/benchmarks/cli-agent.json`](benchmarks/cli-agent.json). On the benchmark repository (10 Vitest cases, 7 failing), the full loop costs about 1,900 tokens across eight calls: reproduce, reproduce again, explain, two inspects, check, verify and guard. The largest single call is `verify` at about 470 tokens. A repeated `reproduce` at the same commit returns in about 70 ms from the cache.
+Every tool response is under 1,500 tokens. The tests check this on each call, and `node scripts/bench-cli.mjs` records it in [`docs/benchmarks/cli-agent.json`](benchmarks/cli-agent.json). On the benchmark repository (10 Vitest cases, 7 failing), the full loop costs about 2,400 tokens across eight calls: reproduce, reproduce again, explain, two inspects, check, verify and guard. The largest are `verify` and `guard`, at about 450 tokens each, because `guard` reruns both commits. A repeated `reproduce` at the same commit returns in about 70 ms from the cache.

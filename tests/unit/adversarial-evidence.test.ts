@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { main } from "../../packages/cli/src/main.mjs";
+import { changedFiles } from "../../packages/cli/src/git.mjs";
 import {
   isJavaScriptTestInput,
   isPytestInput,
@@ -210,5 +211,45 @@ describe("test-input rules", () => {
       unknown: true,
     });
     expect(runnerConfigChange({}, {})).toEqual({ changed: [], unknown: false });
+  });
+});
+
+describe("test-input file names", () => {
+  it("flags every file Pytest reads settings from, at any depth", () => {
+    for (const name of [
+      "pytest.toml",
+      ".pytest.toml",
+      "pytest.ini",
+      ".pytest.ini",
+      "pyproject.toml",
+      "tox.ini",
+      "setup.cfg",
+    ]) {
+      expect(isPytestInput(name), name).toBe(true);
+      expect(isPytestInput("services/api/" + name), name).toBe(true);
+    }
+    expect(isPytestInput("docs/my.pytest.notes.md")).toBe(false);
+    expect(isPytestInput("src/notpytest.ini")).toBe(false);
+  });
+
+  it("sees changed files with non-ASCII names", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "traceyard-names-"));
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@t.test", ...args], {
+        cwd: dir,
+        encoding: "utf8",
+      }).trim();
+    try {
+      git("init", "-q");
+      git("commit", "-qm", "empty", "--allow-empty");
+      await writeFile(join(dir, "caf\u00e9.test.js"), "");
+      git("add", ".");
+      git("commit", "-qm", "test");
+      const files = await changedFiles(dir, "HEAD~1", "HEAD");
+      expect(files).toEqual(["caf\u00e9.test.js"]);
+      expect(files.filter(isTestInput)).toHaveLength(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

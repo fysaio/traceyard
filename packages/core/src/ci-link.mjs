@@ -67,21 +67,64 @@ const testPathPattern = /^[A-Za-z0-9_./@-]+$/;
  * repository-relative paths in first-seen order, without duplicates.
  */
 export function failingTestsFromLog(log) {
+  return readFailures(log).found;
+}
+
+/**
+ * Failure lines that name a test file Traceyard can't read as a plain path,
+ * such as one with spaces, brackets or `../`. A caller that ignored these
+ * could pick another failure as if it were the only one.
+ */
+export function unreadableFailuresInLog(log) {
+  return readFailures(log).unreadable;
+}
+
+const pytestFile = /(?:^|\/)(?:test_[^/]*\.py|[^/]*_test\.py|conftest\.py)$/;
+
+function readFailures(log) {
   const found = [];
+  const unreadable = [];
   const add = (path) => {
     const clean = path.replace(/^\.\//, "");
-    if (testPathPattern.test(clean) && !clean.startsWith("..") && !found.includes(clean))
-      found.push(clean);
+    if (!testPathPattern.test(clean) || clean.startsWith("..")) return false;
+    // conftest.py holds fixtures, not a test that can be run on its own.
+    if (/(?:^|\/)conftest\.py$/.test(clean)) return false;
+    if (!found.includes(clean)) found.push(clean);
+    return true;
   };
   for (const line of cleanLines(log)) {
     // Vitest: " FAIL  src/a.test.ts > suite > case", Jest: "FAIL src/a.test.ts (1.2 s)"
     const js = line.match(
       /^(?:[×✗❯]\s*)?FAIL\s+(?:\|[^|]+\|\s+)?(\S+\.(?:test|spec)\.[cm]?[jt]sx?)\b/,
     );
-    if (js?.[1]) add(js[1]);
     // Pytest short summary: "FAILED tests/test_a.py::test_case - AssertionError"
     const py = line.match(/^FAILED\s+(\S+?\.py)::/);
-    if (py?.[1]) add(py[1]);
+    // Setup, fixture and import failures: "ERROR tests/test_a.py::case - ...".
+    // Applications log "ERROR ..." too, so only a test case or a test file
+    // name counts. The subject may hold spaces; `add` then refuses it.
+    const error = line.match(/^ERROR\s+(.*?\.py)(::|\s+-\s|\s*$)/);
+    const pyError =
+      error && (error[2] === "::" || pytestFile.test(error[1])) ? error[1] : undefined;
+    const path = js?.[1] ?? py?.[1] ?? pyError;
+    if (path && add(path)) continue;
+    const looksFailed =
+      /^(?:[×✗❯]\s*)?FAIL\s.*\.(?:test|spec)\.[cm]?[jt]sx?\b/.test(line) ||
+      /^FAILED\s.*\.py::/.test(line) ||
+      pyError !== undefined;
+    if (looksFailed) {
+      const text = line.slice(0, 160);
+      if (!unreadable.includes(text)) unreadable.push(text);
+    }
   }
-  return found;
+  return { found, unreadable };
+}
+
+/**
+ * Match a path from a job log to the files at the tested commit. Test runners
+ * print paths relative to the directory they ran in, so in a monorepo
+ * `tests/a.py` may mean `services/api/tests/a.py`. Returns every file that
+ * could be meant; callers must not choose between them.
+ */
+export function matchTestPath(logPath, files) {
+  return files.filter((file) => file === logPath || file.endsWith("/" + logPath));
 }

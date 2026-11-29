@@ -58,9 +58,11 @@ A pass only counts as a fix when nothing changed how the test runs. `traceyard v
 - tests, fixtures, snapshots and mocks;
 - setup files such as `vitest.setup.ts`, `jest.setup.js`, `setupTests.ts` and `*.setup.ts`;
 - Vitest, Vite and Jest config and workspace files;
-- Pytest modules, `conftest.py` and Pytest or dependency configuration.
+- Pytest modules, `conftest.py`, dependency files, and every file Pytest reads settings from: `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini` and `setup.cfg`.
 
 Each JavaScript run also records a digest of its runner configuration. The digest covers the package script that ran, the `jest` key in `package.json`, and the contents of any file the script names with `--config` or `-c`. When the two runs' digests differ, `package.json` is reported as a changed test input. This catches a fix commit that points the test script at a lenient config, or edits a config file whose name matches no rule. When only one run has a digest, for example a baseline from an older runner, the comparison is recorded as a limitation. If `package.json` also changed, it is flagged as a changed test input.
+
+A test input that is a symlink also counts as changed when its target changes, in local verification only: hosted verification does not follow links yet.
 
 Hostile fix commits for each of these cases are kept as fixtures in [`tests/unit/adversarial-evidence.test.ts`](../tests/unit/adversarial-evidence.test.ts). Files that a config imports, rather than names, are not followed.
 

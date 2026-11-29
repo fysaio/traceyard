@@ -128,13 +128,25 @@ export async function readReceipt(stateDir, id) {
     const { digest, ...body } = receipt;
     const intact =
       digest === "sha256:" + createHash("sha256").update(canonical(body)).digest("hex");
-    return { receipt, intact, jsonPath: join(receiptsDir(stateDir), name + ".json") };
+    return { id: name, receipt, intact, jsonPath: join(receiptsDir(stateDir), name + ".json") };
   } catch {
     return null;
   }
 }
 
-/** Newest receipts first, without checking digests. */
+const RECORDED = new Set([
+  "FIXED",
+  "NEEDS_REVIEW",
+  "STILL_FAILING",
+  "NOT_REPRODUCED",
+  "INCONCLUSIVE",
+]);
+const text = (value) => (typeof value === "string" ? value : null);
+
+/**
+ * Newest receipts first, without checking digests. Receipts are editable files,
+ * so only fields of the expected type are returned, and the id is the file name.
+ */
 export async function listReceipts(stateDir, limit = 5) {
   const files = (await readdir(receiptsDir(stateDir)).catch(() => []))
     .filter((f) => /^rcpt_[0-9]{17}_[a-f0-9]{6}\.json$/.test(f))
@@ -144,7 +156,15 @@ export async function listReceipts(stateDir, limit = 5) {
   const receipts = [];
   for (const file of files)
     try {
-      receipts.push(JSON.parse(await readFile(join(receiptsDir(stateDir), file), "utf8")));
+      const r = JSON.parse(await readFile(join(receiptsDir(stateDir), file), "utf8"));
+      const commit = text(r.candidate?.commit);
+      receipts.push({
+        id: file.replace(/\.json$/, ""),
+        test: { path: text(r.test?.path) },
+        candidate: { commit: /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) ? commit : null },
+        verdict: RECORDED.has(r.verdict) ? r.verdict : "UNKNOWN",
+        createdAt: text(r.createdAt),
+      });
     } catch {
       // Skip unreadable receipts; `traceyard receipt <id>` reports them.
     }

@@ -29,6 +29,7 @@ export function verifyVerdict(input: {
   candidate: Run;
   testPath: string;
   changedFiles: string[];
+  linked?: string[];
 }): Verdict & { changedTests: string[] };
 export function guardVerdict(input: {
   receipt: {
@@ -46,4 +47,12 @@ export function guardVerdict(input: {
   } | null;
   intact: boolean;
   head: string | null;
+  id?: string;
+}): Verdict;
+export function receiptTest(receipt: unknown): { path: string; case: string | null } | null;
+export function guardRecheckVerdict(input: {
+  recheck: Verdict;
+  test: { path: string; case: string | null };
+  baseline: string;
+  head: string;
 }): Verdict;

@@ -227,13 +227,14 @@ export function createLocalServer({ repo: serverRepo, env = process.env, fetcher
     "guard",
     {
       description:
-        "Before saying a bug is fixed or opening a pull request: FIXED only if HEAD is the fix commit of an intact FIXED receipt. UNVERIFIED or NEEDS_REVIEW means the claim is not proven yet.",
+        "Before saying a bug is fixed or opening a pull request: reruns the receipt's test at the failing commit and at HEAD. FIXED covers that one test, not the suite or merge safety. UNVERIFIED, NEEDS_REVIEW or BLOCKED means the claim is not proven yet.",
       inputSchema: {
         receiptId: receiptId.optional().describe("A specific receipt. Defaults to the newest."),
         repo: repo.optional(),
         outputChars: budget,
       },
-      annotations: readOnly,
+      // Installs dependencies for exact-commit checkouts, which can use the network.
+      annotations: { ...runsTests, openWorldHint: true },
     },
     (args, extra) => run("guard", {}, args.receiptId, args, extra),
   );
