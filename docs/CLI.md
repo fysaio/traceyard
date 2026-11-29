@@ -13,7 +13,7 @@ traceyard receipt                               # Markdown you can paste into th
 
 Coding agents get the same commands as MCP tools with `traceyard mcp`. See [Coding agents](#coding-agents-mcp).
 
-Released use is `npx traceyard@0.1.0` (or `npx traceyard` when you intentionally want the current latest). From a checkout, after `npm ci` and with Node.js 22.12.0 or newer, use `node packages/cli/bin/traceyard.mjs` for development.
+Released use is `npx traceyard@0.1.1` (or `npx traceyard` when you intentionally want the current latest). From a checkout, after `npm ci` and with Node.js 22.12.0 or newer, use `node packages/cli/bin/traceyard.mjs` for development.
 
 ## Commands
 

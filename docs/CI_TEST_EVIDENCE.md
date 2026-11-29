@@ -1,6 +1,6 @@
 # CI test evidence
 
-TraceYard can summarize JUnit results from a test job, compare failures with the default branch, and show prior runs with a different outcome for the same test. It works in the GitHub Actions run where tests already execute. The current release is `0.1.0`; use Node.js 22.12.0 or newer locally.
+TraceYard can summarize JUnit results from a test job, compare failures with the default branch, and show prior runs with a different outcome for the same test. It works in the GitHub Actions run where tests already execute. The current release is `0.1.1`; use Node.js 22.12.0 or newer locally.
 
 ## Add it to a test job
 

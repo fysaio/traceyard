@@ -40,4 +40,4 @@ Catalog APIs are bounded to up to 500 application traces and 100 source discover
 
 ## CLI status
 
-The released npm CLI is available as `npx traceyard@0.1.0`. From a source checkout, after `npm ci` and with Node.js 22.12.0 or newer, use `node packages/cli/bin/traceyard.mjs ...` as the development fallback. See [repository setup](REPOSITORY_SETUP.md) and the [CLI guide](CLI.md) for the complete local and hosted paths.
+The released npm CLI is available as `npx traceyard@0.1.1`. From a source checkout, after `npm ci` and with Node.js 22.12.0 or newer, use `node packages/cli/bin/traceyard.mjs ...` as the development fallback. See [repository setup](REPOSITORY_SETUP.md) and the [CLI guide](CLI.md) for the complete local and hosted paths.
