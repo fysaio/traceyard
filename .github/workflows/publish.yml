@@ -239,7 +239,7 @@ jobs:
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          npm view "traceyard@$VERSION" version --registry=https://registry.npmjs.org/
+          node scripts/verify-npm-availability.mjs
       - name: Verify GitHub Packages availability
         env:
           GH_TOKEN: ${{ github.token }}

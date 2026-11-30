@@ -152,6 +152,15 @@ describe("versioned evidence contract", () => {
     expect(result.success).toBe(false);
   });
 
+  it("does not infer an absent check without an authoritative expected-check set", () => {
+    const representedChecks = [{ id: "unit", status: "PASSED" as const, required: true }];
+    expect(
+      deriveEvidenceOutcome({ state: "COMPLETED", scope: "REQUIRED", checks: representedChecks }),
+    ).toEqual({ state: "COMPLETED", claim: "REQUIRED_PASS" });
+    // A future policy consumer must supply the repository-owned expected set
+    // to detect an unrepresented integration check; this contract cannot guess.
+  });
+
   it("rejects a forged success that carries failure evidence", () => {
     const result = investigationReportSchema.safeParse({
       ...report,
