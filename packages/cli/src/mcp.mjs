@@ -133,6 +133,20 @@ export function createLocalServer({ repo: serverRepo, env = process.env, fetcher
   };
 
   server.registerTool(
+    "discover",
+    {
+      description:
+        "Describe the repository root, package manager, workspaces, supported test adapters, policy, CI hints, prerequisites, and explicit limitations. This is observational: it does not execute repository code or claim runtime proof.",
+      inputSchema: {
+        repo: repo.optional(),
+        outputChars: budget,
+      },
+      annotations: readOnly,
+    },
+    (args, extra) => run("discover", {}, undefined, args, extra),
+  );
+
+  server.registerTool(
     "reproduce",
     {
       description:

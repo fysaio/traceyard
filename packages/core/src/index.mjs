@@ -5,6 +5,7 @@ import { runInvestigationPlan, runTargetedTest } from "./test-evidence.mjs";
 import { withCommit } from "./worktree.mjs";
 
 export { analyzeRepositoryFiles, indexRepository, relatedTests } from "./repository-index.mjs";
+export { discoverRepository } from "./capabilities.mjs";
 export {
   normalizeVitestReport,
   prepareTargetedTest,

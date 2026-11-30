@@ -75,10 +75,11 @@ describe("traceyard mcp", () => {
     await rm(repo, { recursive: true, force: true });
   });
 
-  it("offers the six local tools with agent instructions", async () => {
+  it("offers the local tools with agent instructions", async () => {
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([
       "check",
+      "discover",
       "explain",
       "guard",
       "inspect",
@@ -88,7 +89,20 @@ describe("traceyard mcp", () => {
     expect(tools.find((t) => t.name === "inspect")!.annotations).toMatchObject({
       readOnlyHint: true,
     });
+    expect(tools.find((t) => t.name === "discover")!.annotations).toMatchObject({
+      readOnlyHint: true,
+    });
     expect(client.getInstructions()).toMatch(/Fix the code, not the test/);
+  });
+
+  it("returns a deterministic observational capability profile", async () => {
+    const discovered = await call("discover");
+    expect(discovered.structuredContent).toMatchObject({
+      schemaVersion: 1,
+      status: "AVAILABLE",
+      tool: "discover",
+      profile: { observational: true, packageManager: { name: "npm" } },
+    });
   });
 
   it("runs the whole loop: reproduce, check, verify, guard", async () => {
@@ -169,7 +183,7 @@ describe("traceyard mcp", () => {
 
   it("records tokens returned per tool call", () => {
     // The budget the tests enforce, recorded so regressions show up in review.
-    for (const name of ["reproduce", "check", "verify", "guard", "explain", "inspect"])
+    for (const name of ["discover", "reproduce", "check", "verify", "guard", "explain", "inspect"])
       expect(tokens[name], name).toBeGreaterThan(0);
     expect(Math.max(...Object.values(tokens))).toBeLessThan(1500);
   });
@@ -187,7 +201,7 @@ describe("traceyard mcp over stdio", () => {
     const client = new Client({ name: "stdio-test", version: "1.0.0" });
     try {
       await client.connect(transport);
-      expect((await client.listTools()).tools).toHaveLength(6);
+      expect((await client.listTools()).tools).toHaveLength(7);
       const result = (await client.callTool({
         name: "reproduce",
         arguments: { testPath: "sum.test.js", commit: broken },

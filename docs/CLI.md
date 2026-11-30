@@ -3,6 +3,7 @@
 Prove a failing test is fixed on your own machine. No TraceYard account or server is required. Test execution is local; dependency installation, optional Git fetching, and the initial package bootstrap can use the network when requested.
 
 ```bash
+traceyard discover                              # inspect repository capabilities without running code
 traceyard repro src/cart.test.ts --at 3f2c9e1   # fails at the commit CI tested
 traceyard check                                 # run it against your edits, as often as you like
 git commit -am "Fix cart rounding"
@@ -14,6 +15,12 @@ traceyard receipt                               # Markdown you can paste into th
 Coding agents get the same commands as MCP tools with `traceyard mcp`. See [Coding agents](#coding-agents-mcp).
 
 Released use is `npx traceyard@0.1.1` (or `npx traceyard` when you intentionally want the current latest). From a checkout, after `npm ci` and with Node.js 22.12.0 or newer, use `node packages/cli/bin/traceyard.mjs` for development.
+
+### `traceyard discover`
+
+`discover` returns a versioned, machine-readable capability profile. It reports the repository root, detected package manager, package/workspace boundaries, scripts, candidate test entry points, supported local adapters, policy-file presence, CI workflow hints, prerequisites, and limitations. The same profile is available through the local MCP `discover` tool.
+
+Discovery is observational. It reads repository metadata and source paths but does not execute repository code, resolve dynamic configuration, or turn static source relationships into runtime proof. Unknown and incomplete areas remain explicit, and an indexed candidate test is not a claim that the full suite is covered.
 
 ## Commands
 
