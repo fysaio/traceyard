@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Starts an installed `traceyard mcp` and checks it lists the six local tools.
+// Starts an installed `traceyard mcp` and checks it lists the seven local tools.
 //   node scripts/smoke-mcp.mjs path/to/traceyard
 import assert from "node:assert/strict";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -18,6 +18,7 @@ await client.connect(
 const { tools } = await client.listTools();
 assert.deepEqual(tools.map((tool) => tool.name).sort(), [
   "check",
+  "discover",
   "explain",
   "guard",
   "inspect",

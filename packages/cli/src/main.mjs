@@ -35,10 +35,12 @@ import {
   verifyVerdict,
 } from "./verdicts.mjs";
 import { VERSION } from "./version.mjs";
+import { discoverRepository } from "../../core/src/capabilities.mjs";
 
 const HELP = `traceyard ${VERSION}: prove a failing test is fixed, on your machine.
 
 Usage:
+  traceyard discover                                      Describe repository capabilities without executing code
   traceyard repro [test] [--at <sha> | --from <actions-url>]   Rerun the failing test at the exact commit
   traceyard check [test]                                       Run the test against your working tree
   traceyard verify [test] [--before <sha>] [--after <sha>]     Failed before, passes now, test untouched
@@ -86,6 +88,7 @@ const defaults = { json: false, log: false, fetch: false, install: false, fresh:
 
 /** Flags that only make sense for some commands. Everything else applies everywhere. */
 const allowed = {
+  discover: [],
   repro: ["at", "from", "case"],
   check: ["case"],
   verify: ["before", "after", "case"],
@@ -204,6 +207,14 @@ function text(result) {
   if (result.changedTests?.length)
     lines.push(`  Test files changed: ${result.changedTests.join(", ")}`);
   if (result.receipt) lines.push(`  Receipt: ${result.receipt.markdownPath}`);
+  if (result.profile) {
+    lines.push(
+      `  Repository: ${result.profile.repository.root}`,
+      `  Package manager: ${result.profile.packageManager.name} (${result.profile.packageManager.source})`,
+      `  Workspaces: ${result.profile.workspaces.length}; candidate tests: ${result.profile.entryPoints.length}`,
+      `  Policy: ${result.profile.policy.status}; CI workflows: ${result.profile.ci.workflows.length}`,
+    );
+  }
   for (const warning of result.warnings) lines.push(`  Note: ${warning}`);
   lines.push(`Next: ${result.next}`);
   return lines.join("\n");
@@ -475,6 +486,21 @@ async function defaultTest(ctx) {
       "Pass the test file, or run `traceyard repro <test>` first so Traceyard remembers it.",
     );
   return { path: last.test, case: ctx.values.case ?? last.case ?? null, last };
+}
+
+async function discover(ctx) {
+  const profile = await discoverRepository(ctx.root);
+  return {
+    verdict: "AVAILABLE",
+    summary: `Found ${profile.workspaces.length} package workspace(s) and ${profile.entryPoints.length} candidate test entr${profile.entryPoints.length === 1 ? "y" : "ies"}.`,
+    next: profile.entryPoints.length
+      ? "Choose a candidate test, then run `traceyard repro <test> --at <sha>` to collect execution evidence."
+      : "Add a supported test entry point or inspect the limitations before attempting execution.",
+    profile,
+    test: null,
+    runs: [],
+    warnings: [],
+  };
 }
 
 async function check(ctx) {
@@ -905,6 +931,7 @@ const remembering = (handler) => async (ctx) => {
 };
 
 const handlers = {
+  discover,
   repro: remembering(repro),
   check: remembering(check),
   verify: remembering(verify),
