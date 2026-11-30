@@ -1,8 +1,10 @@
 # TraceYard
 
-Rerun a failing test at its original commit, then check the same test against your fix.
+Evidence-bound engineering verification infrastructure for coding agents.
 
-When CI goes red, the failing assertion, checkout SHA, and rerun often end up in different places. TraceYard keeps them together so you and your coding agent can review the same evidence before merging.
+TraceYard helps an agent understand what a repository supports, plan bounded checks, reproduce failures, inspect evidence, and verify changes before merge. Its first proven workflow is rerunning a failing test at its original commit and checking the same test against a fix; that workflow is the starting point, not the limit of the product.
+
+When an engineering change is consequential, the relevant assertion, checkout SHA, affected surfaces, and rerun often end up in different places. TraceYard keeps repository context and verification evidence together so you and your coding agent can review what was checked, what remains uncertain, and whether the evidence applies to the proposed change.
 
 ## 5-minute quickstart
 
