@@ -9,7 +9,7 @@ export type WorkflowState =
   | "completed";
 
 export interface WorkflowExecution {
-  phase: "run" | "repro" | "check" | "verify";
+  phase: "run" | "repro" | "check" | "verify" | "guard";
   checkId: string;
   evidenceId: string | null;
   verdict: string;

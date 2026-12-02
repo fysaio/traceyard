@@ -121,7 +121,7 @@ const workflowSchema = z.object({
     unsupportedBoundaries: z.array(z.string().min(1).max(500)).max(30),
   }).strict(),
   executions: z.array(z.object({
-    phase: z.enum(["run", "repro", "check", "verify"]),
+    phase: z.enum(["run", "repro", "check", "verify", "guard"]),
     checkId: z.string().regex(/^check_[a-f0-9]{20}$/),
     evidenceId: evidenceId.nullable(),
     verdict: z.string(),

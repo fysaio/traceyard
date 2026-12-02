@@ -10,6 +10,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createLocalServer } from "../../packages/cli/src/mcp.mjs";
 import { estimateTokens } from "../../packages/cli/src/compact.mjs";
 import { main } from "../../packages/cli/src/main.mjs";
+import { cliResultSchema } from "../../shared/contracts/cli";
 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync("git", ["-c", "user.name=Traceyard", "-c", "user.email=t@traceyard.test", ...args], {
@@ -219,6 +220,7 @@ describe("traceyard mcp", () => {
     const guarded = await call("guard");
     expect(guarded.structuredContent).toMatchObject({ status: "FIXED", tool: "guard" });
     const inspectedPlan = await call("inspect", { workflowId: workflow.workflowId });
+    cliResultSchema.shape.workflow.unwrap().parse(inspectedPlan.structuredContent!.workflow);
     expect(inspectedPlan.structuredContent).toMatchObject({
       workflow: {
         workflowId: workflow.workflowId,

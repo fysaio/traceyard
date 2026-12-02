@@ -649,7 +649,10 @@ describe("persistent CLI workflow", () => {
       });
       const verified = await cli(repo, ["verify"]);
       expect(verified).toMatchObject({ verdict: "FIXED", evidenceEnvelope: { revision: { commit: fixed } } });
+      const guarded = await cli(repo, ["guard"]);
+      expect(guarded).toMatchObject({ command: "guard", verdict: "FIXED" });
       const inspected = await cli(repo, ["inspect", "--plan", workflowId]);
+      cliResultSchema.parse(inspected);
       expect(inspected.workflow!.executions).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
@@ -662,6 +665,15 @@ describe("persistent CLI workflow", () => {
               commit: fixed,
               provisional: false,
               exactPlannedCommit: true,
+            }),
+          }),
+          expect.objectContaining({
+            phase: "guard",
+            checkId: selected.id,
+            evidenceId: expect.any(String),
+            revision: expect.objectContaining({
+              commit: fixed,
+              inputFingerprint: expect.any(String),
             }),
           }),
         ]),
