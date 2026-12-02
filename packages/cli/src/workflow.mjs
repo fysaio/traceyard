@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { discoverRepository } from "../../core/src/capabilities.mjs";
 import { fingerprint } from "../../core/src/evidence.mjs";
@@ -61,8 +61,11 @@ async function chooseBase(root, requestedBase) {
 }
 
 async function currentInputs({ root, baseCommit }) {
-  const actualRoot = await repositoryRoot(root);
-  if (!actualRoot || comparableRoot(actualRoot) !== comparableRoot(root))
+  const [actualRoot, inputRoot] = await Promise.all([
+    repositoryRoot(root),
+    realpath(root).catch(() => root),
+  ]);
+  if (!actualRoot || comparableRoot(actualRoot) !== comparableRoot(inputRoot))
     throw new Error("The workflow repository root changed; start a new plan from the repository root.");
   const [treeBefore, index, head, github, status] = await Promise.all([
     worktreeSnapshot(root),
