@@ -1,6 +1,7 @@
 import type { InvestigationReport } from "../../../shared/contracts/investigation-execution";
 import type { PackageManagerName } from "./package-manager.mjs";
 
+export * from "./change-planner.mjs";
 export * from "./repository-index.mjs";
 export * from "./test-evidence.mjs";
 export * from "./discovery.mjs";

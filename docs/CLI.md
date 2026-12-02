@@ -4,6 +4,9 @@ Prove a failing test is fixed on your own machine. No TraceYard account or serve
 
 ```bash
 traceyard discover                              # inspect repository capabilities without running code
+traceyard plan --base <sha>                      # persist a bounded plan for changed paths
+traceyard run <check-id>                         # run one supported selected test from that plan
+traceyard inspect --plan <workflow-id>           # review selected/omitted checks and linked evidence
 traceyard repro src/cart.test.ts --at 3f2c9e1   # fails at the commit CI tested
 traceyard check                                 # run it against your edits, as often as you like
 git commit -am "Fix cart rounding"
@@ -21,6 +24,16 @@ Released use is `npx traceyard@0.1.1` (or `npx traceyard` when you intentionally
 `discover` returns a versioned, machine-readable capability profile. It reports the repository root, detected package manager, package/workspace boundaries, scripts, candidate test entry points, supported local adapters, policy-file presence, CI workflow hints, prerequisites, and limitations. The same profile is available through the local MCP `discover` tool.
 
 Discovery is observational. It reads repository metadata and source paths but does not execute repository code, resolve dynamic configuration, or turn static source relationships into runtime proof. Unknown and incomplete areas remain explicit, and an indexed candidate test is not a claim that the full suite is covered.
+
+### `traceyard plan [--base <sha>]`, `traceyard run [check-id]`, and persistent inspection
+
+`plan` compares the selected base with the current repository tree, reuses the existing repository index and capability profile, then saves a bounded change-aware candidate plan. Without `--base`, it uses `HEAD` when the working tree has changes; otherwise it uses `HEAD^` when available. The plan records selected and omitted checks, why each was selected or omitted, prerequisites, estimated cost and latency, and a heuristic confidence score for ranking and disclosure. These numeric scores are not calibrated probabilities. It also records affected and unexamined surfaces and static-analysis limits. An incomplete index or unresolved dependency broadens or limits the plan instead of claiming complete coverage. Static relationships do not prove runtime reachability or architectural coverage.
+
+`run` executes only a selected test-file check with a supported local adapter. If the plan contains exactly one supported test check, its ID can be omitted; otherwise pass a selected `check_<20 hex characters>` ID. Package scripts are inspectable candidates but are not executed by this local workflow. Run checks with unmet prerequisites are blocked. A run uses the current working tree, so its evidence is provisional and bound to the measured worktree fingerprint, not an exact commit; its workflow event also records the plan input fingerprint. Traceyard recomputes repository, revision, index, profile, policy, environment and worktree identity before execution and after the run. If those inputs change or cannot be fingerprinted completely, the plan becomes stale and cannot be run again. Run `plan` to refresh.
+
+Plans and their bounded execution history live under `.traceyard/workflows/`. Traceyard keeps at most 20 workflow records per repository; missing, malformed, or evicted IDs are reported as unavailable rather than silently selecting another plan. `inspect --plan <workflow-id>` pages selected and omitted checks with their decision metadata. It also returns a stable affected-surface page with a total and `nextOffset`; use `--surface-offset <n>` and `--surface-limit <n>` (maximum 20) to continue. MCP `inspect` provides the matching `surfaceOffset`, `surfaceLimit`, and `affectedSurfacePage.nextOffset` fields. Appends are serialized and duplicate evidence deliveries update the existing event rather than adding a second copy. `inspect <evidence-id>` continues to page the full test log in bounded slices; use the workflow ID to inspect its linked execution metadata. With no ID, `inspect` summarizes the latest saved workflow alongside recent runs and receipts. The MCP tools `plan`, `run`, and `inspect` use the same state and semantics, so known repository and plan identifiers persist across tool calls.
+
+Use `verify` after committing to compare the failing baseline with the exact candidate commit. That evidence is bound to commit revisions and inputs and is distinct from provisional working-tree evidence. A workflow event sets `exactPlannedCommit` only when the candidate SHA is the planned HEAD, the saved plan captured a clean and complete worktree, and a fresh identity check still matches the plan's input fingerprint. This label describes revision identity only; it does not widen the test scope or promote local evidence to a trusted hosted result. A focused pass still covers only its selected test; it does not prove the complete suite or merge safety.
 
 ## Commands
 
@@ -67,7 +80,7 @@ traceyard guard || exit 1
 
 Explains one failure from a recorded run. The default is the last failing run's first failure. You get the failure message with terminal codes and dependency stack frames removed, the `file:line` it points to, and 13 lines of source around that line at the run's commit, so an agent doesn't have to open the file.
 
-### `traceyard inspect [evidence] [--offset <n>] [--limit <n>]`
+### `traceyard inspect [evidence] [--offset <n>] [--limit <n>] [--plan <id>] [--surface-offset <n>] [--surface-limit <n>]`
 
 Without an ID, `inspect` lists the 8 most recent runs and the 5 most recent receipts. With an evidence ID, it returns one slice of that run's full test log, 3,000 characters by default and at most 4,000. Follow `evidence.nextOffset` to read the next slice. With a receipt ID, it behaves like `receipt`.
 
@@ -92,6 +105,10 @@ Receipts have trust level `local`: they record what ran on this machine. Signed 
 | `--failure <n>`   | `explain` only: which failure to explain. Default 1.                     |
 | `--offset <n>`    | `inspect` only: where the log slice starts. Default 0.                   |
 | `--limit <n>`     | `inspect` only: slice length in characters, 200 to 4,000. Default 3,000. |
+| `--base <sha>`    | `plan` only: base commit for changed-path discovery.                         |
+| `--plan <id>`     | `run` or `inspect` only: select a persisted workflow ID.                    |
+| `--surface-offset <n>` | `inspect` only: start at this affected-surface index.                  |
+| `--surface-limit <n>` | `inspect` only: affected surfaces per page, up to 20.                    |
 
 ## Exit codes
 
@@ -192,16 +209,19 @@ Installed dependencies are cached per user, outside the repository: `~/.cache/tr
 
 ## Coding agents (MCP)
 
-`traceyard mcp` serves six local tools over stdio to any MCP client. They run on your machine with no account. Hosted MCP is a different server with three tools (`investigate`, `inspect`, and `verify`) and requires OAuth plus project authorization; see [Connect a coding agent](MCP.md). The local tools return a bounded result envelope; they are not interchangeable with the hosted tool schemas.
+`traceyard mcp` serves local tools over stdio to any MCP client. They run on your machine with no account. Hosted MCP is a different server with three tools (`investigate`, `inspect`, and `verify`) and requires OAuth plus project authorization; see [Connect a coding agent](MCP.md). The local tools return a bounded result envelope; they are not interchangeable with the hosted tool schemas.
 
 | Tool        | Same as             | Use                                                                                     |
 | ----------- | ------------------- | --------------------------------------------------------------------------------------- |
+| `discover`  | `traceyard discover`| Inspect repository capabilities without executing code.                                |
+| `plan`      | `traceyard plan`    | Persist a bounded selected/omitted candidate-check plan for changed paths.              |
+| `run`       | `traceyard run`     | Run one supported selected test from a fresh plan; stale plans are rejected.            |
 | `reproduce` | `traceyard repro`   | Rerun the failing test at the exact commit, or at the commit a GitHub Actions job used. |
 | `check`     | `traceyard check`   | Run it against the working tree after each fix attempt.                                 |
 | `verify`    | `traceyard verify`  | Prove the committed fix and write a receipt.                                            |
 | `guard`     | `traceyard guard`   | Before claiming "fixed": reruns the receipt's test; `FIXED` covers that test only.      |
 | `explain`   | `traceyard explain` | The first failure, the line it points to, and the source around it.                     |
-| `inspect`   | `traceyard inspect` | Recent runs and receipts, a run's full log in slices, or a receipt's Markdown.          |
+| `inspect`   | `traceyard inspect` | Workflow plans and linked executions, recent runs and receipts, or a full log in slices.|
 
 Each tool takes an optional `repo` (absolute path). It defaults to the directory the server started in, or to `--repo`.
 

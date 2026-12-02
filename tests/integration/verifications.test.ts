@@ -5,6 +5,8 @@ import { getDefaultProjectId } from "../../worker/persistence/projects";
 import { createInvestigation, getInvestigation } from "../../worker/services/investigation-service";
 import { createVerification, getVerification } from "../../worker/services/verification-service";
 import {
+  investigationPolicyFingerprint,
+  investigationRunnerSettingsFingerprint,
   recordInvestigationReport,
   startInvestigationExecution,
 } from "../../worker/services/investigation-execution";
@@ -73,6 +75,7 @@ async function fixture(baselineOverrides: Partial<InvestigationReport> = {}) {
     counts: { passed: 0, failed: 1, skipped: 0 },
     failures: [{ file: "sum.test.ts", name: "adds", message: "Expected 3, received -1" }],
     message: "One failed test",
+    runnerConfig: "1".repeat(64),
     durationMs: 200,
     exitCode: 1,
     truncated: false,
@@ -80,9 +83,24 @@ async function fixture(baselineOverrides: Partial<InvestigationReport> = {}) {
     ...baselineOverrides,
   };
   await env.DB.prepare(
-    "INSERT INTO investigation_attempts(id,investigation_id,request_id,plan_json,status,report_json,created_at,updated_at) VALUES(?,?,?,'{}','FAILED',?,?,?)",
+    "INSERT INTO investigation_attempts(id,investigation_id,request_id,plan_json,status,report_json,created_at,updated_at) VALUES(?,?,?,?,'FAILED',?,?,?)",
   )
-    .bind("iat_" + "a".repeat(32), baseline.id, report.requestId, JSON.stringify(report), at, at)
+    .bind(
+      "iat_" + "a".repeat(32),
+      baseline.id,
+      report.requestId,
+      JSON.stringify({
+        policyFingerprint: await investigationPolicyFingerprint(),
+        runnerSettingsFingerprint: await investigationRunnerSettingsFingerprint({
+          directory: ".",
+          startScript: "",
+          port: 3000,
+        }),
+      }),
+      JSON.stringify(report),
+      at,
+      at,
+    )
     .run();
   return { userId: user.id, projectId, baseline, report };
 }
@@ -129,6 +147,24 @@ async function complete(
   });
 }
 describe("repair verification", () => {
+  it("refuses to reuse a baseline after the project is connected to another repository", async () => {
+    const a = await fixture();
+    await env.DB.prepare("UPDATE project_repositories SET full_name='verify-owner/other' WHERE project_id=?")
+      .bind(a.projectId)
+      .run();
+    await expect(
+      createVerification(
+        configured,
+        a.userId,
+        a.projectId,
+        a.baseline.id,
+        "b".repeat(40),
+        undefined,
+        github(["sum.ts"]),
+      ),
+    ).rejects.toMatchObject({ code: "BASELINE_REPOSITORY_MISMATCH" });
+  });
+
   it("does not present an older report as the result of a blocked retry", async () => {
     const a = await fixture();
     expect(
@@ -146,6 +182,55 @@ describe("repair verification", () => {
     expect(retry.attempts).toHaveLength(2);
     expect(retry.execution).toBeUndefined();
     expect(retry.evidence.length).toBeGreaterThan(0);
+  });
+  it("uses a successful latest candidate retry instead of the first blocked attempt", async () => {
+    const a = await fixture(),
+      v = await createVerification(
+        configured,
+        a.userId,
+        a.projectId,
+        a.baseline.id,
+        "b".repeat(40),
+        undefined,
+        github(["sum.ts"]),
+      );
+    expect(v.verdict).toBe("BLOCKED");
+    await startInvestigationExecution(
+      configured,
+      a.userId,
+      a.projectId,
+      v.candidateId,
+      { testPath: "sum.test.ts" },
+      github(["sum.ts"]),
+    );
+    const latest = await env.DB.prepare(
+      "SELECT id,request_id FROM investigation_attempts WHERE investigation_id=? ORDER BY rowid DESC LIMIT 1",
+    )
+      .bind(v.candidateId)
+      .first<{ id: string; request_id: string }>();
+    expect(latest?.id).toBeTruthy();
+    await env.DB.batch([
+      env.DB.prepare("UPDATE repository_check_requests SET runner_id='local-candidate' WHERE id=?").bind(
+        latest!.request_id,
+      ),
+      env.DB.prepare("UPDATE investigation_attempts SET status='QUEUED' WHERE id=?").bind(latest!.id),
+      env.DB.prepare("UPDATE investigations SET status='EXECUTING' WHERE id=?").bind(v.candidateId),
+    ]);
+    await recordInvestigationReport(env.DB, a.projectId, v.candidateId, {
+      ...a.report,
+      requestId: latest!.request_id,
+      runId: "local-candidate",
+      commit: "b".repeat(40),
+      status: "SUCCEEDED",
+      counts: { passed: 1, failed: 0, skipped: 0 },
+      failures: [],
+      message: "Retry passed",
+      exitCode: 0,
+    });
+    expect(await getVerification(env.DB, a.userId, a.projectId, v.id)).toMatchObject({
+      verdict: "PASSED",
+      candidateRun: { commit: "b".repeat(40), status: "SUCCEEDED" },
+    });
   });
   it("pins a candidate and preserves the original failure, with idempotent requests", async () => {
     const a = await fixture(),
@@ -268,6 +353,53 @@ describe("repair verification", () => {
     expect(result.changedTests).toEqual(["package.json"]);
     expect(result.evidence.claim).toBe("INCONCLUSIVE");
   });
+  it("requires matching server-snapshotted runner settings across attempts", async () => {
+    const a = await fixture();
+    await env.DB.prepare("UPDATE investigation_attempts SET plan_json=? WHERE investigation_id=?")
+      .bind(
+        JSON.stringify({
+          policyFingerprint: await investigationPolicyFingerprint(),
+          runnerSettingsFingerprint: "f".repeat(64),
+        }),
+        a.baseline.id,
+      )
+      .run();
+    const v = await createVerification(
+      configured,
+      a.userId,
+      a.projectId,
+      a.baseline.id,
+      "b".repeat(40),
+      undefined,
+      github(["sum.ts"]),
+    );
+    await complete(a, v.candidateId);
+    const result = await getVerification(env.DB, a.userId, a.projectId, v.id);
+    expect(result.verdict).toBe("INCONCLUSIVE");
+    expect(result.evidence.claim).toBe("INCONCLUSIVE");
+    expect(result.evidence.checks).toContainEqual({
+      id: "same-runner-settings",
+      status: "FAILED",
+      required: false,
+    });
+  });
+  it("requires review when only a dependency lockfile changed", async () => {
+    const a = await fixture(),
+      v = await createVerification(
+        configured,
+        a.userId,
+        a.projectId,
+        a.baseline.id,
+        "b".repeat(40),
+        undefined,
+        github(["sum.ts", "package-lock.json"]),
+      );
+    await complete(a, v.candidateId);
+    const result = await getVerification(env.DB, a.userId, a.projectId, v.id);
+    expect(result.verdict).toBe("REVIEW_TEST_CHANGES");
+    expect(result.changedTests).toEqual(["package-lock.json"]);
+    expect(result.evidence.claim).toBe("INCONCLUSIVE");
+  });
   it("uses the shared rules for setup files and runner config", async () => {
     const a = await fixture(),
       v = await createVerification(
@@ -284,8 +416,8 @@ describe("repair verification", () => {
     expect(result.verdict).toBe("REVIEW_TEST_CHANGES");
     expect(result.changedTests).toEqual(["vitest.setup.ts", "vitest.config.ts"]);
   });
-  it("records a limitation when only one run recorded its runner configuration", async () => {
-    const a = await fixture(),
+  it("keeps a verification inconclusive when only one run recorded its runner configuration", async () => {
+    const a = await fixture({ runnerConfig: undefined }),
       v = await createVerification(
         configured,
         a.userId,
@@ -297,8 +429,56 @@ describe("repair verification", () => {
       );
     await complete(a, v.candidateId, { runnerConfig: "2".repeat(64) });
     const result = await getVerification(env.DB, a.userId, a.projectId, v.id);
-    expect(result.verdict).toBe("PASSED");
+    expect(result.verdict).toBe("INCONCLUSIVE");
     expect(result.limitations.join(" ")).toContain("runner configuration");
+    expect(result.evidence.claim).toBe("INCONCLUSIVE");
+  });
+  it("keeps a passing candidate inconclusive when the runtime Node version changed", async () => {
+    const a = await fixture(),
+      v = await createVerification(
+        configured,
+        a.userId,
+        a.projectId,
+        a.baseline.id,
+        "b".repeat(40),
+        undefined,
+        github(["sum.ts"]),
+      );
+    await complete(a, v.candidateId, { nodeVersion: "v23.0.0" });
+    const result = await getVerification(env.DB, a.userId, a.projectId, v.id);
+    expect(result.verdict).toBe("INCONCLUSIVE");
+    expect(result.evidence.claim).toBe("INCONCLUSIVE");
+    expect(result.evidence.checks).toContainEqual({
+      id: "known-unchanged-runner-environment",
+      status: "FAILED",
+      required: false,
+    });
+  });
+  it("does not reuse a baseline report with an unknown execution policy", async () => {
+    const a = await fixture(),
+      v = await createVerification(
+        configured,
+        a.userId,
+        a.projectId,
+        a.baseline.id,
+        "b".repeat(40),
+        undefined,
+        github(["sum.ts"]),
+      );
+    await env.DB.prepare(
+      "UPDATE investigation_attempts SET plan_json='{}' WHERE investigation_id=?",
+    )
+      .bind(a.baseline.id)
+      .run();
+    await complete(a, v.candidateId);
+    const result = await getVerification(env.DB, a.userId, a.projectId, v.id);
+    expect(result.verdict).toBe("INCONCLUSIVE");
+    expect(result.evidence.claim).toBe("INCONCLUSIVE");
+    expect(result.evidence.checks).toContainEqual({
+      id: "same-execution-policy",
+      status: "FAILED",
+      required: false,
+    });
   });
   it("needs review when an unrecorded runner configuration sits beside a changed package.json", async () => {
     const b = await fixture(),

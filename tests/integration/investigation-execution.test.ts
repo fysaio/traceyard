@@ -113,6 +113,90 @@ describe("investigation execution lifecycle", () => {
       }),
     ).rejects.toThrow("overwritten");
   });
+  it.each(["policyFingerprint", "testPath", "runnerSettingsFingerprint"] as const)(
+    "rejects a report after the stored %s identity changes",
+    async (field) => {
+      const a = await setup();
+      const launched = await startInvestigationExecution(env, a.userId, a.projectId, a.inv.id, {
+        testPath: "test/actual.test.ts",
+      });
+      const attempt = launched.attempts[0]!;
+      await env.DB.batch([
+        env.DB.prepare(
+          "UPDATE repository_check_requests SET runner_id='local-fixture' WHERE id=?",
+        ).bind(attempt.requestId),
+        env.DB.prepare("UPDATE investigation_attempts SET status='QUEUED' WHERE request_id=?").bind(
+          attempt.requestId,
+        ),
+        env.DB.prepare("UPDATE investigations SET status='EXECUTING' WHERE id=?").bind(a.inv.id),
+      ]);
+      const plan = JSON.parse(
+        (await env.DB.prepare("SELECT plan_json FROM investigation_attempts WHERE request_id=?")
+          .bind(attempt.requestId)
+          .first<{ plan_json: string }>())!.plan_json,
+      ) as Record<string, unknown>;
+      plan[field] = field === "testPath" ? "test/other.test.ts" : "0".repeat(64);
+      await env.DB.prepare("UPDATE investigation_attempts SET plan_json=? WHERE request_id=?")
+        .bind(JSON.stringify(plan), attempt.requestId)
+        .run();
+      const report: InvestigationReport = {
+        requestId: attempt.requestId,
+        runId: "local-fixture",
+        commit: null,
+        status: "FAILED",
+        command: { directory: ".", script: "test", testPath: "test/actual.test.ts" },
+        counts: { passed: 0, failed: 1, skipped: 0 },
+        failures: [{ file: "test/actual.test.ts", name: "fails", message: "Expected failure" }],
+        message: "One failed",
+        runnerConfig: "1".repeat(64),
+        durationMs: 10,
+        exitCode: 1,
+        truncated: false,
+        nodeVersion: "v22",
+      };
+      await expect(
+        recordInvestigationReport(env.DB, a.projectId, a.inv.id, report),
+      ).rejects.toMatchObject({ code: "INVESTIGATION_IDENTITY_MISMATCH" });
+      expect(
+        await env.DB.prepare("SELECT report_json FROM investigation_attempts WHERE request_id=?")
+          .bind(attempt.requestId)
+          .first(),
+      ).toEqual({ report_json: null });
+    },
+  );
+  it("rejects a non-blocked report when its runner environment identity is unknown", async () => {
+    const a = await setup();
+    const launched = await startInvestigationExecution(env, a.userId, a.projectId, a.inv.id, {
+      testPath: "test/actual.test.ts",
+    });
+    const attempt = launched.attempts[0]!;
+    await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE repository_check_requests SET runner_id='local-fixture' WHERE id=?",
+      ).bind(attempt.requestId),
+      env.DB.prepare("UPDATE investigation_attempts SET status='QUEUED' WHERE request_id=?").bind(
+        attempt.requestId,
+      ),
+      env.DB.prepare("UPDATE investigations SET status='EXECUTING' WHERE id=?").bind(a.inv.id),
+    ]);
+    const report: InvestigationReport = {
+      requestId: attempt.requestId,
+      runId: "local-fixture",
+      commit: null,
+      status: "SUCCEEDED",
+      command: { directory: ".", script: "test", testPath: "test/actual.test.ts" },
+      counts: { passed: 1, failed: 0, skipped: 0 },
+      failures: [],
+      message: "One passed",
+      durationMs: 10,
+      exitCode: 0,
+      truncated: false,
+      nodeVersion: "v22",
+    };
+    await expect(
+      recordInvestigationReport(env.DB, a.projectId, a.inv.id, report),
+    ).rejects.toMatchObject({ code: "INVESTIGATION_ENVIRONMENT_UNKNOWN" });
+  });
   it("keeps cancellation terminal when a late executor result arrives", async () => {
     const a = await setup(),
       report = await seed(a);

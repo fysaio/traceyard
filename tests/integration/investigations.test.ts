@@ -631,6 +631,7 @@ describe("explicit commit selection", () => {
       counts: { passed: 1, failed: 0, skipped: 0 },
       failures: [],
       message: "One test passed",
+      runnerConfig: "1".repeat(64),
       durationMs: 150,
       exitCode: 0,
       truncated: false,

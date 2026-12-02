@@ -89,14 +89,43 @@ it("does not invent test success from a successful GitHub job", async () => {
   expect(await job(project)).toMatchObject({ status: "SKIPPED" });
 });
 
-it("rejects results from a different run attempt or repository", async () => {
+it("closes an incompatible run identity as stale instead of leaving it silently running", async () => {
   const { project } = await seed();
   await syncRepositoryChecks(env, project, async () => ({
     ...completed,
     run_attempt: 2,
     repository: { id: 99 },
   }));
-  expect(await job(project)).toMatchObject({ status: "RUNNING" });
+  expect(await job(project)).toMatchObject({ status: "STALE", phase: "complete" });
+  expect(JSON.parse((await job(project))!.events_json).at(-1)).toMatchObject({
+    status: "STALE",
+    message: expect.stringMatching(/newer or different attempt/),
+  });
+});
+
+it("does not apply a newer GitHub attempt result to an older check row", async () => {
+  const { project } = await seed(),
+    at = new Date(Date.now() - 5 * 60000).toISOString();
+  await env.DB.prepare(
+    "INSERT INTO repository_jobs(id,project_id,commit_sha,source,phase,status,events_json,updated_at) VALUES('123-2',?,?,'github','test','RUNNING','[]',?)",
+  )
+    .bind(project, "b".repeat(40), at)
+    .run();
+  await syncRepositoryChecks(
+    env,
+    project,
+    async () => ({ ...completed, run_attempt: 2, head_sha: "b".repeat(40) }),
+    "123-1",
+  );
+  const old = await env.DB.prepare(
+      "SELECT status,events_json FROM repository_jobs WHERE id='123-1'",
+    ).first<{ status: string; events_json: string }>(),
+    newest = await env.DB.prepare(
+      "SELECT status,events_json FROM repository_jobs WHERE id='123-2'",
+    ).first<{ status: string; events_json: string }>();
+  expect(old?.status).toBe("STALE");
+  expect(old?.events_json).toContain("newer or different attempt");
+  expect(newest).toMatchObject({ status: "RUNNING", events_json: "[]" });
 });
 
 it("preserves received test evidence when GitHub confirms success", async () => {
@@ -121,7 +150,11 @@ it("preserves received test evidence when GitHub confirms success", async () => 
 it("recovers cancellation without treating it as successful testing", async () => {
   const { project } = await seed();
   await syncRepositoryChecks(env, project, async () => ({ ...completed, conclusion: "cancelled" }));
-  expect(await job(project)).toMatchObject({ status: "CANCELLED" });
+  expect(await job(project)).toMatchObject({ status: "CANCELLED", phase: "complete" });
+  expect(JSON.parse((await job(project))!.events_json).at(-1)).toMatchObject({
+    status: "CANCELLED",
+    message: expect.stringMatching(/was cancelled/),
+  });
 });
 
 it("does not overwrite a runner report that arrives during reconciliation", async () => {
