@@ -2,7 +2,10 @@ import { investigationRequestSchema } from "../../shared/contracts/investigation
 import type { InvestigationReport } from "../../shared/contracts/investigation-execution";
 import type { Verification, VerificationRun } from "../../shared/contracts/verification";
 import { createInvestigation, getInvestigation } from "./investigation-service";
-import { startInvestigationExecution } from "./investigation-execution";
+import {
+  investigationPolicyFingerprint,
+  startInvestigationExecution,
+} from "./investigation-execution";
 import { githubRequest } from "../repositories/github";
 import { badRequest, conflict, notFound } from "../api/errors";
 import { randomId, sha256Hex } from "../lib/crypto";
@@ -94,13 +97,14 @@ type Attempt = {
   id: string;
   status: string;
   report_json: string | null;
+  plan_json?: string;
   created_at?: string;
   updated_at?: string;
 };
-async function firstCandidateAttempt(db: D1Database, id: string) {
+async function latestCandidateAttempt(db: D1Database, id: string) {
   return db
     .prepare(
-      "SELECT id,status,report_json,created_at,updated_at FROM investigation_attempts WHERE investigation_id=? ORDER BY rowid LIMIT 1",
+      "SELECT id,status,report_json,plan_json,created_at,updated_at FROM investigation_attempts WHERE investigation_id=? ORDER BY rowid DESC LIMIT 1",
     )
     .bind(id)
     .first<Attempt>();
@@ -113,7 +117,7 @@ async function baselineAttempt(
 ) {
   const row = await db
     .prepare(
-      `SELECT id,status,report_json FROM investigation_attempts WHERE investigation_id=? AND
+      `SELECT id,status,report_json,plan_json FROM investigation_attempts WHERE investigation_id=? AND
        (request_id=? OR (? IS NULL AND status='FAILED' AND created_at<=?)) ORDER BY rowid DESC LIMIT 1`,
     )
     .bind(id, requestId, requestId, before)
@@ -122,6 +126,22 @@ async function baselineAttempt(
 }
 function readReport(attempt: Attempt | null): InvestigationReport | null {
   return attempt?.report_json ? (JSON.parse(attempt.report_json) as InvestigationReport) : null;
+}
+function readPolicyFingerprint(attempt: Attempt | null): string | null {
+  try {
+    const value = attempt?.plan_json ? JSON.parse(attempt.plan_json).policyFingerprint : null;
+    return typeof value === "string" && /^[a-f0-9]{64}$/.test(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+function readRunnerSettingsFingerprint(attempt: Attempt | null): string | null {
+  try {
+    const value = attempt?.plan_json ? JSON.parse(attempt.plan_json).runnerSettingsFingerprint : null;
+    return typeof value === "string" && /^[a-f0-9]{64}$/.test(value) ? value : null;
+  } catch {
+    return null;
+  }
 }
 function runEvidence(
   attempt: Attempt | null,
@@ -207,10 +227,15 @@ export async function getVerification(
   const candidate = await getInvestigation(db, userId, projectId, row.candidate_id);
   const [original, rerun] = await Promise.all([
     baselineAttempt(db, row.baseline_id, row.baseline_request_id, row.created_at),
-    firstCandidateAttempt(db, row.candidate_id),
+    latestCandidateAttempt(db, row.candidate_id),
   ]);
   const baseline = readReport(original),
     report = readReport(rerun),
+    baselinePolicyFingerprint = readPolicyFingerprint(original),
+    candidatePolicyFingerprint = readPolicyFingerprint(rerun),
+    expectedPolicyFingerprint = await investigationPolicyFingerprint(),
+    baselineRunnerSettingsFingerprint = readRunnerSettingsFingerprint(original),
+    candidateRunnerSettingsFingerprint = readRunnerSettingsFingerprint(rerun),
     baselineRun = runEvidence(original, baseline),
     candidateRun = runEvidence(rerun, report);
   const changedFiles = JSON.parse(row.changed_files_json) as string[],
@@ -278,6 +303,39 @@ export async function getVerification(
       label = "Passed with test changes";
       summary =
         "The recorded check passed with changed tests or fixtures. Review the changed paths before relying on the result.";
+    } else if (
+      !baselinePolicyFingerprint ||
+      !candidatePolicyFingerprint ||
+      baselinePolicyFingerprint !== candidatePolicyFingerprint ||
+      candidatePolicyFingerprint !== expectedPolicyFingerprint
+    ) {
+      verdict = "INCONCLUSIVE";
+      label = "Inconclusive";
+      summary =
+        "The execution policy identity is missing or changed between runs. The earlier evidence was not reused as a pass.";
+    } else if (
+      !baselineRunnerSettingsFingerprint ||
+      !candidateRunnerSettingsFingerprint ||
+      baselineRunnerSettingsFingerprint !== candidateRunnerSettingsFingerprint
+    ) {
+      verdict = "INCONCLUSIVE";
+      label = "Inconclusive";
+      summary =
+        "The server-snapshotted runner settings are missing or changed between attempts. The earlier evidence was not reused as a pass.";
+    } else if (
+      !baseline.runnerConfig ||
+      !report.runnerConfig ||
+      !baseline.nodeVersion ||
+      !report.nodeVersion ||
+      baseline.command.directory !== report.command.directory ||
+      baseline.command.script !== report.command.script ||
+      baseline.nodeVersion !== report.nodeVersion ||
+      baseline.runnerConfig !== report.runnerConfig
+    ) {
+      verdict = "INCONCLUSIVE";
+      label = "Inconclusive";
+      summary =
+        "The runner configuration or environment changed or was not recorded for both executions. The earlier evidence was not reused as a pass.";
     } else {
       verdict = "PASSED";
       label = "Confirmed";
@@ -289,6 +347,21 @@ export async function getVerification(
   if (configChange.unknown)
     limitations.push(
       "Only one of the two runs recorded its runner configuration, so a changed test script or runner config was not compared.",
+    );
+  if (
+    !baselinePolicyFingerprint ||
+    !candidatePolicyFingerprint ||
+    baselinePolicyFingerprint !== candidatePolicyFingerprint ||
+    candidatePolicyFingerprint !== expectedPolicyFingerprint
+  )
+    limitations.push("The baseline and candidate do not both identify the same execution policy.");
+  if (
+    !baselineRunnerSettingsFingerprint ||
+    !candidateRunnerSettingsFingerprint ||
+    baselineRunnerSettingsFingerprint !== candidateRunnerSettingsFingerprint
+  )
+    limitations.push(
+      "The baseline and candidate do not both identify the same server-snapshotted runner settings.",
     );
   if (report?.coverage?.omittedTests)
     limitations.push(
@@ -305,6 +378,11 @@ export async function getVerification(
     candidateRun,
     baseline,
     report,
+    baselinePolicyFingerprint,
+    candidatePolicyFingerprint,
+    expectedPolicyFingerprint,
+    baselineRunnerSettingsFingerprint,
+    candidateRunnerSettingsFingerprint,
     candidateAttempt: rerun
       ? {
           status: rerun.status,
@@ -390,6 +468,14 @@ export async function createVerification(
     throw badRequest(
       "REPOSITORY_ACCESS_REQUIRED",
       "Connect GitHub repository access to verify a candidate commit.",
+    );
+  if (
+    !baseline.snapshot.repository ||
+    baseline.snapshot.repository.toLowerCase() !== repo.full_name.toLowerCase()
+  )
+    throw conflict(
+      "BASELINE_REPOSITORY_MISMATCH",
+      "The baseline does not identify the currently connected repository; it cannot be reused for this verification.",
     );
   const comparison = await githubRequest<{
     status: string;

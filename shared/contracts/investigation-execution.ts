@@ -20,6 +20,19 @@ export const investigationPlanSchema = z
       .string()
       .regex(/^[a-f0-9]{40}$/)
       .optional(),
+    /** Server-computed identity for the accepted execution policy and its immutable inputs. */
+    policyFingerprint: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
+    inputFingerprint: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
+    runnerSettingsFingerprint: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
     replayRecording: z
       .object({ id: z.string().regex(/^rcd_[a-f0-9]{32}$/), manifest: recordingManifestSchema })
       .strict()

@@ -5,6 +5,12 @@ import { tmpdir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { sanitizeDiagnostic } from "../packages/core/src/test-report.mjs";
+import { runnerConfigDigest } from "../packages/core/src/test-inputs.mjs";
+
+export function replayRunnerFingerprint(runnerConfig, imageIdentity) {
+  return createHash("sha256").update(JSON.stringify({ runnerConfig, imageIdentity })).digest("hex");
+}
+
 function command(args, timeout = 120000) {
   return new Promise((done, reject) => {
     const child = spawn("/usr/bin/docker", args, { stdio: ["ignore", "pipe", "pipe"] });
@@ -76,7 +82,8 @@ export async function replayVitest(root, invocation, plan) {
     const dockerfile = fileURLToPath(new URL("./replay.Dockerfile", import.meta.url));
     digest.update(await readFile(dockerfile));
     await cp(dockerfile, join(context, "Dockerfile"));
-    const image = "traceyard-replay:" + digest.digest("hex").slice(0, 20),
+    const imageIdentity = digest.digest("hex"),
+      image = "traceyard-replay:" + imageIdentity.slice(0, 20),
       present = await command(["image", "inspect", image], 10000);
     if (present.code !== 0) {
       const built = await command(["build", "--quiet", "--tag", image, context], 180000);
@@ -152,7 +159,19 @@ export async function replayVitest(root, invocation, plan) {
           : "The isolated executor did not produce a complete result.",
       );
     const result = JSON.parse(line.slice("TRACEYARD_REPLAY_RESULT=".length));
-    return { ...result, durationMs: Date.now() - started };
+    const directory = join(root, invocation.directory),
+      pkg = JSON.parse(await readFile(join(directory, "package.json"), "utf8")),
+      configIdentity = await runnerConfigDigest({
+        root,
+        directory,
+        pkg,
+        script: invocation.script,
+      });
+    return {
+      ...result,
+      durationMs: Date.now() - started,
+      runnerConfig: replayRunnerFingerprint(configIdentity, imageIdentity),
+    };
   } catch (error) {
     return blocked("Replay isolation failed: " + sanitizeDiagnostic(error.message));
   } finally {

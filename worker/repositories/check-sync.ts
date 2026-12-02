@@ -82,14 +82,36 @@ export async function syncRepositoryChecks(
       if (!claim) return;
       try {
         const result = await read(repo, job);
-        if (
+        const runId = Number(job.id.split("-")[0]);
+        const identityMismatch =
           `${result.id}-${result.run_attempt}` !== job.id ||
           result.repository.id !== repo.repository_id ||
           result.path !== ".github/workflows/traceyard.yml" ||
           result.head_branch !== repo.default_branch ||
-          result.head_sha !== job.commit_sha
-        )
-          throw Error("Run identity mismatch");
+          result.head_sha !== job.commit_sha;
+        if (identityMismatch) {
+          const superseded =
+            result.id === runId && result.run_attempt !== Number(job.id.split("-")[1]);
+          const stale = JSON.stringify(
+            [
+              ...events,
+              {
+                phase: "complete",
+                status: "STALE",
+                message: superseded
+                  ? "GitHub reported a newer or different attempt for this run. This check is stale; its result was not applied to another attempt."
+                  : "GitHub returned a run with a different repository, workflow, branch, revision, or identity. This check is stale and no pass was recorded.",
+                at,
+              },
+            ].slice(-30),
+          );
+          await env.DB.prepare(
+            "UPDATE repository_jobs SET phase='complete',status='STALE',events_json=?,updated_at=? WHERE project_id=? AND id=? AND status='RUNNING' AND events_json=?",
+          )
+            .bind(stale, at, projectId, job.id, claimed)
+            .run();
+          return;
+        }
         if (result.status !== "completed") {
           const confirmed = JSON.stringify(
             [

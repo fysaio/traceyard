@@ -15,6 +15,30 @@ import {
 } from "./investigation-service";
 import { getRecording } from "./recording-service";
 import type { InvestigationRequest } from "../../shared/contracts/investigations";
+import { canonicalJson } from "../../shared/contracts/evidence";
+import { runnerConfigSchema } from "../../shared/repository/workspace";
+import { sha256Hex } from "../lib/crypto";
+
+const EXECUTION_POLICY = {
+  id: "traceyard-focused-investigation",
+  version: 1,
+  runnerProtocol: 3,
+  accept: ["authorized-runner", "exact-revision", "exact-selected-test", "known-runner-config"],
+} as const;
+
+export async function investigationPolicyFingerprint() {
+  return sha256Hex(canonicalJson(EXECUTION_POLICY));
+}
+
+export async function investigationRunnerSettingsFingerprint(config: unknown) {
+  return sha256Hex(canonicalJson(config));
+}
+
+export async function investigationInputFingerprint(plan: InvestigationPlan) {
+  const { policyFingerprint: _policy, inputFingerprint: _input, ...inputs } = plan;
+  return sha256Hex(canonicalJson(inputs));
+}
+
 export async function beginInvestigation(
   env: Env,
   userId: string,
@@ -180,6 +204,12 @@ export async function startInvestigationExecution(
       "INVESTIGATION_ATTEMPT_LIMIT",
       "This investigation reached its three-attempt budget. Its evidence remains available.",
     );
+  const configRow = await env.DB.prepare(
+    "SELECT config_json FROM repository_runner_configs WHERE project_id=?",
+  )
+    .bind(projectId)
+    .first<{ config_json: string }>();
+  const runnerConfig = runnerConfigSchema.parse(configRow ? JSON.parse(configRow.config_json) : {});
   const claim = await env.DB.prepare(
     "UPDATE investigations SET status='EXECUTING',updated_at=? WHERE id=? AND project_id=? AND status IN ('EVIDENCE_READY','BLOCKED') RETURNING id",
   )
@@ -202,6 +232,9 @@ export async function startInvestigationExecution(
     commit: inv.snapshot.commit,
     timeoutMs: 120000,
   };
+  plan.runnerSettingsFingerprint = await investigationRunnerSettingsFingerprint(runnerConfig);
+  plan.policyFingerprint = await investigationPolicyFingerprint();
+  plan.inputFingerprint = await investigationInputFingerprint(plan);
   try {
     await env.DB.batch([
       env.DB.prepare(
@@ -213,7 +246,7 @@ export async function startInvestigationExecution(
         requestId,
         projectId,
         JSON.stringify({
-          config: { directory: ".", startScript: "", port: 3000 },
+          config: runnerConfig,
           cases: [],
           investigation: plan,
         }),
@@ -283,7 +316,7 @@ export async function recordInvestigationReport(
 ) {
   const row = await db
     .prepare(
-      "SELECT a.id,a.plan_json,a.report_json,a.status,r.runner_id,i.status AS investigation_status,EXISTS(SELECT 1 FROM investigation_attempts n WHERE n.investigation_id=a.investigation_id AND n.rowid>a.rowid) AS superseded FROM investigation_attempts a JOIN investigations i ON i.id=a.investigation_id JOIN repository_check_requests r ON r.id=a.request_id AND r.project_id=i.project_id WHERE a.investigation_id=? AND a.request_id=? AND i.project_id=?",
+      "SELECT a.id,a.plan_json,a.report_json,a.status,r.runner_id,r.snapshot_json,i.status AS investigation_status,EXISTS(SELECT 1 FROM investigation_attempts n WHERE n.investigation_id=a.investigation_id AND n.rowid>a.rowid) AS superseded FROM investigation_attempts a JOIN investigations i ON i.id=a.investigation_id JOIN repository_check_requests r ON r.id=a.request_id AND r.project_id=i.project_id WHERE a.investigation_id=? AND a.request_id=? AND i.project_id=?",
     )
     .bind(id, report.requestId, projectId)
     .first<{
@@ -292,11 +325,41 @@ export async function recordInvestigationReport(
       report_json: string | null;
       status: string;
       runner_id: string | null;
+      snapshot_json: string;
       investigation_status: string;
       superseded: number;
     }>();
   if (!row) throw notFound("Investigation attempt not found.");
   const plan = JSON.parse(row.plan_json) as InvestigationPlan;
+  const requestSnapshot = JSON.parse(row.snapshot_json) as {
+    config?: unknown;
+    investigation?: InvestigationPlan;
+  };
+  const snapshotPlan = requestSnapshot.investigation;
+  if (
+    plan.policyFingerprint ||
+    plan.inputFingerprint ||
+    plan.runnerSettingsFingerprint ||
+    snapshotPlan?.policyFingerprint ||
+    snapshotPlan?.inputFingerprint ||
+    snapshotPlan?.runnerSettingsFingerprint
+  ) {
+    if (
+      !plan.policyFingerprint ||
+      !plan.inputFingerprint ||
+      !plan.runnerSettingsFingerprint ||
+      !snapshotPlan ||
+      canonicalJson(snapshotPlan) !== canonicalJson(plan) ||
+      plan.policyFingerprint !== (await investigationPolicyFingerprint()) ||
+      plan.inputFingerprint !== (await investigationInputFingerprint(plan)) ||
+      plan.runnerSettingsFingerprint !==
+        (await investigationRunnerSettingsFingerprint(requestSnapshot.config))
+    )
+      throw conflict(
+        "INVESTIGATION_IDENTITY_MISMATCH",
+        "The stored execution policy or requested inputs changed; this report was not recorded.",
+      );
+  }
   if (
     report.flakeRuns &&
     (!plan.flakeCandidate ||
@@ -342,6 +405,15 @@ export async function recordInvestigationReport(
     throw conflict(
       "INVESTIGATION_TEST_MISMATCH",
       "The executed test differs from the requested test.",
+    );
+  if (
+    (plan.policyFingerprint || plan.inputFingerprint || plan.runnerSettingsFingerprint) &&
+    report.status !== "BLOCKED" &&
+    !report.runnerConfig
+  )
+    throw conflict(
+      "INVESTIGATION_ENVIRONMENT_UNKNOWN",
+      "The runner did not report its test configuration, so this result cannot be retained as verified evidence.",
     );
   const json = JSON.stringify(redact(report));
   if (row.report_json) {

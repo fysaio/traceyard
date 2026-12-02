@@ -40,6 +40,11 @@ export interface VerificationFacts {
   baseline: InvestigationReport | null;
   report: InvestigationReport | null;
   candidateAttempt: { status: string; created_at: string; updated_at: string } | null;
+  baselinePolicyFingerprint: string | null;
+  candidatePolicyFingerprint: string | null;
+  expectedPolicyFingerprint: string | null;
+  baselineRunnerSettingsFingerprint: string | null;
+  candidateRunnerSettingsFingerprint: string | null;
   changedFiles: string[];
   changedTests: string[];
   comparisonIncomplete: boolean;
@@ -76,6 +81,29 @@ export function verificationChecks(facts: VerificationFacts): Check[] {
     candidateRun.testCase === baselineRun.testCase &&
     candidateRun.commit === facts.candidateCommit;
   const reportMatchesCandidate = !!report && report.commit === facts.candidateCommit;
+  const policyMatches =
+    !!facts.baselinePolicyFingerprint &&
+    !!facts.candidatePolicyFingerprint &&
+    !!facts.expectedPolicyFingerprint &&
+    facts.baselinePolicyFingerprint === facts.candidatePolicyFingerprint &&
+    facts.candidatePolicyFingerprint === facts.expectedPolicyFingerprint;
+  const runnerSettingsMatch =
+    !!facts.baselineRunnerSettingsFingerprint &&
+    !!facts.candidateRunnerSettingsFingerprint &&
+    facts.baselineRunnerSettingsFingerprint === facts.candidateRunnerSettingsFingerprint;
+  const environmentKnown =
+    !!baseline?.runnerConfig &&
+    !!report?.runnerConfig &&
+    !!baseline?.nodeVersion &&
+    !!report?.nodeVersion &&
+    !!baseline?.command.script &&
+    !!report?.command.script;
+  const environmentMatches =
+    environmentKnown &&
+    baseline!.runnerConfig === report!.runnerConfig &&
+    baseline!.nodeVersion === report!.nodeVersion &&
+    baseline!.command.directory === report!.command.directory &&
+    baseline!.command.script === report!.command.script;
   let passesAfter: Status = "NOT_RUN";
   if (blocked) passesAfter = "BLOCKED";
   else if (ran)
@@ -91,6 +119,13 @@ export function verificationChecks(facts: VerificationFacts): Check[] {
     { id: "same-test-and-commit", status: after(sameTest), required: false },
     { id: "report-commit", status: after(reportMatchesCandidate), required: false },
     { id: `passes-after:${label}`, status: passesAfter, required: false },
+    { id: "same-execution-policy", status: pass(policyMatches), required: false },
+    { id: "same-runner-settings", status: pass(runnerSettingsMatch), required: false },
+    {
+      id: "known-unchanged-runner-environment",
+      status: pass(environmentMatches),
+      required: false,
+    },
     {
       id: "no-new-skips",
       status: after((report?.counts.skipped ?? 0) <= (baseline?.counts.skipped ?? 0)),
@@ -161,16 +196,28 @@ export async function verificationEnvelope(facts: VerificationFacts): Promise<Ev
         baseline: facts.baselineRun?.commit ?? null,
         candidate: facts.candidateCommit,
         changedFiles: [...facts.changedFiles].sort(),
+        baselinePolicy: facts.baselinePolicyFingerprint,
+        candidatePolicy: facts.candidatePolicyFingerprint,
+        expectedPolicy: facts.expectedPolicyFingerprint,
+        baselineRunnerSettings: facts.baselineRunnerSettingsFingerprint,
+        candidateRunnerSettings: facts.candidateRunnerSettingsFingerprint,
       }),
       policyFingerprint: await fingerprint({ policy: "traceyard-hosted-verification", version: 1 }),
       environmentFingerprint: await fingerprint({
         baseline: facts.baseline
-          ? { node: facts.baseline.nodeVersion, script: facts.baseline.command.script }
+          ? {
+              node: facts.baseline.nodeVersion,
+              script: facts.baseline.command.script,
+              directory: facts.baseline.command.directory,
+              runnerConfig: facts.baseline.runnerConfig ?? null,
+            }
           : null,
         candidate: facts.report
           ? {
               node: facts.report.nodeVersion,
               script: facts.report.command.script,
+              directory: facts.report.command.directory,
+              runnerConfig: facts.report.runnerConfig ?? null,
               replay: facts.report.replay?.isolation ?? null,
             }
           : null,
