@@ -22,7 +22,11 @@ const SESSION_STATES = new Set([
 ]);
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 const comparableRoot = (value) => {
-  const normalized = resolve(value).replace(/[\\/]+$/, "");
+  const resolved = resolve(value);
+  const withoutExtendedPrefix = process.platform === "win32"
+    ? resolved.replace(/^\\\\\?\\/, "")
+    : resolved;
+  const normalized = withoutExtendedPrefix.replace(/[\\/]+$/, "");
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 };
 const plansDirectory = (stateDir) => join(stateDir, "workflows");
