@@ -155,6 +155,19 @@ describe("test-input rules", () => {
     expect(isJavaScriptTestInput("conftest.py")).toBe(false);
   });
 
+  it("treats dependency lockfiles as test inputs", () => {
+    for (const path of [
+      "package-lock.json",
+      "npm-shrinkwrap.json",
+      "pnpm-lock.yaml",
+      "yarn.lock",
+      "bun.lock",
+      "bun.lockb",
+      "packages/app/package-lock.json",
+    ])
+      expect(isTestInput(path), path).toBe(true);
+  });
+
   it("reads the config a script names", () => {
     expect(scriptConfigPath("vitest run --config ./ci.config.ts")).toBe("./ci.config.ts");
     expect(scriptConfigPath("jest -c=jest.ci.js --ci")).toBe("jest.ci.js");

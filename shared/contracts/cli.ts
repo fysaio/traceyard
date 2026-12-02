@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { evidenceEnvelopeSchema } from "./evidence";
+import { capabilityProfileSchema } from "./capability-profile";
 
 // The `traceyard --json` output contract. Documented in docs/CLI.md. The local
 // MCP server (#48) returns the same shapes. Additive changes keep
@@ -14,6 +15,130 @@ const counts = z
     skipped: z.number().int().min(0),
   })
   .strict();
+
+const workflowState = z.enum([
+  "planned",
+  "queued",
+  "running",
+  "cached",
+  "blocked",
+  "cancelled",
+  "stale",
+  "completed",
+]);
+const workflowInvocation = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("test-file"),
+    path: z.string().min(1).max(240),
+    packageManager: z.enum(["npm", "pnpm", "yarn", "bun", "unknown"]),
+    runner: z.enum(["vitest", "jest", "pytest"]).nullable(),
+  }).strict(),
+  z.object({
+    kind: z.literal("package-script"),
+    script: z.string().min(1).max(80),
+    packageManager: z.enum(["npm", "pnpm", "yarn", "bun", "unknown"]),
+  }).strict(),
+]);
+const workflowCheckFields = {
+  id: z.string().regex(/^check_[a-f0-9]{20}$/),
+  kind: z.enum(["test", "script-test", "script"]),
+  target: z.string().min(1).max(240),
+  packageDirectory: z.string().min(1).max(240),
+  reason: z.string().min(1).max(500),
+  evidence: z.array(z.string().min(1).max(300)).min(1).max(100),
+  prerequisites: z.array(z.string().max(300)).max(20),
+  cost: z.enum(["low", "medium", "high"]),
+  latency: z.enum(["short", "moderate", "long"]),
+  confidence: z.number().min(0).max(1),
+  invocation: workflowInvocation,
+};
+const workflowCheck = z.discriminatedUnion("decision", [
+  z.object({ decision: z.literal("selected"), ...workflowCheckFields }).strict(),
+  z.object({
+    decision: z.literal("omitted"),
+    ...workflowCheckFields,
+    omissionReason: z.enum(["selection_budget", "workspace_budget", "no_detected_relationship"]),
+  }).strict(),
+]);
+const workflowSchema = z.object({
+  workflowId: z.string().regex(/^wf_[a-f0-9]{24}$/),
+  state: workflowState,
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+  repository: z.object({ id: z.string(), root: z.string() }).strict(),
+  revision: z.object({
+    baseCommit: z.string().regex(/^[a-f0-9]{40}$/),
+    candidateCommit: z.string().regex(/^[a-f0-9]{40}$/),
+    worktreeFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+    worktreeComplete: z.boolean(),
+    worktreeClean: z.boolean(),
+    inputFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+    policyFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+    environmentFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+  }).strict(),
+  plan: z.object({
+    planId: z.string().regex(/^plan_[a-f0-9]{24}$/),
+    snapshotId: z.string().regex(/^[a-f0-9]{64}$/),
+    changedPaths: z.array(z.string().min(1).max(240)).min(1).max(500),
+    policy: z.object({
+      maxChecks: z.number().int().min(1).max(100),
+      maxChecksPerWorkspace: z.number().int().min(1).max(100),
+      includeScripts: z.boolean(),
+    }).strict(),
+    coverage: z.object({
+      status: z.enum(["targeted", "broadened", "incomplete"]),
+      indexTruncated: z.boolean(),
+      unresolvedImportsPresent: z.boolean(),
+      unknownChangedPaths: z.array(z.string().min(1).max(240)).max(500),
+      warnings: z.array(z.string().max(300)).max(30),
+    }).strict(),
+    selectedCount: z.number().int().min(0),
+    omittedCount: z.number().int().min(0),
+    checks: z.array(workflowCheck).max(20),
+    page: z.object({
+      offset: z.number().int().min(0),
+      limit: z.number().int().min(1).max(20),
+      total: z.number().int().min(0),
+      nextOffset: z.number().int().min(0).nullable(),
+    }).strict(),
+    affectedSurfaces: z.array(z.object({
+      path: z.string().min(1).max(240),
+      kind: z.enum(["changed", "reverse_dependent", "workspace"]),
+      evidence: z.array(z.string().min(1).max(300)).min(1).max(100),
+    }).strict()).max(20),
+    affectedSurfaceCount: z.number().int().min(0),
+    affectedSurfacePage: z.object({
+      offset: z.number().int().min(0),
+      limit: z.number().int().min(1).max(20),
+      total: z.number().int().min(0),
+      nextOffset: z.number().int().min(0).nullable(),
+    }).strict(),
+    unexaminedSurfaces: z.array(z.object({
+      surface: z.string().min(1).max(200),
+      reason: z.string().min(1).max(500),
+      evidence: z.array(z.string().max(300)).max(100),
+    }).strict()).max(50),
+    unsupportedBoundaries: z.array(z.string().min(1).max(500)).max(30),
+  }).strict(),
+  executions: z.array(z.object({
+    phase: z.enum(["run", "repro", "check", "verify"]),
+    checkId: z.string().regex(/^check_[a-f0-9]{20}$/),
+    evidenceId: evidenceId.nullable(),
+    verdict: z.string(),
+    runStatus: z.enum(["SUCCEEDED", "FAILED", "BLOCKED"]).nullable(),
+    state: workflowState,
+    revision: z.object({
+      commit: z.string().regex(/^[a-f0-9]{40}$/).nullable(),
+      worktreeFingerprint: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
+      provisional: z.boolean(),
+      inputFingerprint: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+      complete: z.boolean().optional(),
+      exactPlannedCommit: z.boolean().optional(),
+    }).strict(),
+    recordedAt: z.string().datetime(),
+  }).strict()).max(10),
+  staleAt: z.string().datetime().optional(),
+}).strict();
 
 export const cliVerdicts = [
   "REPRODUCED",
@@ -71,7 +196,7 @@ export const cliResultSchema = z
   .object({
     schemaVersion: z.literal(1),
     command: z
-      .enum(["repro", "check", "verify", "guard", "explain", "inspect", "receipt"])
+      .enum(["discover", "plan", "run", "repro", "check", "verify", "guard", "explain", "inspect", "receipt"])
       .nullable(),
     verdict: z.enum(cliVerdicts),
     exitCode: z.number().int(),
@@ -152,6 +277,8 @@ export const cliResultSchema = z
       .optional(),
     // repro, check and verify: the versioned evidence envelope for the run.
     evidenceEnvelope: evidenceEnvelopeSchema.optional(),
+    profile: capabilityProfileSchema.optional(),
+    workflow: workflowSchema.optional(),
     warnings: z.array(z.string()),
   })
   .strict()

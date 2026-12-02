@@ -28,6 +28,10 @@ async function demoRepo() {
     JSON.stringify({ type: "module", scripts: { test: vitestScript() } }),
   );
   await writeFile(
+    join(repo, "package-lock.json"),
+    JSON.stringify({ lockfileVersion: 3, requires: true, packages: { "": {} } }),
+  );
+  await writeFile(
     join(repo, "sum.test.js"),
     `import {it,expect} from ${JSON.stringify(vitestApi())};import {sum} from './sum.js';it('adds numbers',()=>expect(sum(1,2)).toBe(3));`,
   );
@@ -83,7 +87,9 @@ describe("traceyard mcp", () => {
       "explain",
       "guard",
       "inspect",
+      "plan",
       "reproduce",
+      "run",
       "verify",
     ]);
     expect(tools.find((t) => t.name === "inspect")!.annotations).toMatchObject({
@@ -130,6 +136,103 @@ describe("traceyard mcp", () => {
     // Repeating a run at the same commit reuses the recorded result.
     const again = await call("reproduce", { testPath: "sum.test.js", commit: broken });
     expect((again.structuredContent!.runs as { cached: boolean }[])[0]!.cached).toBe(true);
+  }, 60_000);
+
+  it("persists discover, plan, run, inspect and verify without re-entering test identifiers", async () => {
+    await call("discover");
+    await call("reproduce", { testPath: "sum.test.js", commit: broken });
+    const planned = await call("plan", { base: broken });
+    const workflow = planned.structuredContent!.workflow as {
+      workflowId: string;
+      plan: { checks: { decision: string; id: string; kind: string; invocation: { kind: string; runner?: string | null } }[] };
+    };
+    const selected = workflow.plan.checks.find(
+      (check) =>
+        check.decision === "selected" &&
+        check.kind === "test" &&
+        check.invocation.kind === "test-file" &&
+        Boolean(check.invocation.runner),
+    );
+    expect(selected).toBeDefined();
+
+    const run = await call("run", { workflowId: workflow.workflowId, checkId: selected!.id });
+    expect(run.structuredContent).toMatchObject({ status: "PASSED", tool: "run" });
+    const runEvidenceId = (run.structuredContent!.runs as { evidenceId: string }[])[0]!.evidenceId;
+    const inspectedRun = await call("inspect", { evidenceId: runEvidenceId });
+    expect(inspectedRun.structuredContent).toMatchObject({
+      status: "AVAILABLE",
+      evidenceId: runEvidenceId,
+    });
+    const inspectedExecution = await call("inspect", { workflowId: workflow.workflowId });
+    expect(inspectedExecution.structuredContent).toMatchObject({
+      workflow: {
+        workflowId: workflow.workflowId,
+        executions: expect.arrayContaining([
+          expect.objectContaining({ phase: "run", checkId: selected!.id }),
+        ]),
+      },
+    });
+    const firstSurfacePage = await call("inspect", { workflowId: workflow.workflowId, surfaceLimit: 1 });
+    const firstWorkflow = firstSurfacePage.structuredContent!.workflow as {
+      plan: {
+        affectedSurfaceCount: number;
+        affectedSurfacePage: { offset: number; limit: number; total: number; nextOffset: number | null };
+        affectedSurfaces: { path: string }[];
+      };
+    };
+    expect(firstWorkflow.plan.affectedSurfacePage).toMatchObject({
+      offset: 0,
+      limit: 1,
+      total: firstWorkflow.plan.affectedSurfaceCount,
+    });
+    if (firstWorkflow.plan.affectedSurfacePage.nextOffset !== null) {
+      const nextPage = await call("inspect", {
+        workflowId: workflow.workflowId,
+        surfaceOffset: firstWorkflow.plan.affectedSurfacePage.nextOffset,
+        surfaceLimit: 1,
+      });
+      const nextWorkflow = nextPage.structuredContent!.workflow as typeof firstWorkflow;
+      expect(nextWorkflow.plan.affectedSurfacePage.offset).toBe(1);
+      expect(nextWorkflow.plan.affectedSurfaces[0]!.path).not.toBe(
+        firstWorkflow.plan.affectedSurfaces[0]!.path,
+      );
+    }
+
+    const verified = await call("verify");
+    expect(verified.structuredContent).toMatchObject({ status: "FIXED", tool: "verify" });
+    const inspectedPlan = await call("inspect", { workflowId: workflow.workflowId });
+    expect(inspectedPlan.structuredContent).toMatchObject({
+      workflow: {
+        workflowId: workflow.workflowId,
+        executions: expect.arrayContaining([
+          expect.objectContaining({
+            phase: "run",
+            revision: expect.objectContaining({ provisional: true }),
+          }),
+          expect.objectContaining({
+            phase: "verify",
+            revision: expect.objectContaining({
+              commit: fixed,
+              provisional: false,
+              exactPlannedCommit: true,
+            }),
+          }),
+        ]),
+      },
+    });
+
+    const stalePlan = await call("plan", { base: broken });
+    const staleWorkflow = (stalePlan.structuredContent!.workflow as { workflowId: string }).workflowId;
+    await writeFile(join(repo, "sum.js"), "export const sum=(a,b)=>a-b; // changed after planning\n");
+    const staleRun = await call("run", { workflowId: staleWorkflow });
+    expect(staleRun.structuredContent).toMatchObject({
+      status: "INCONCLUSIVE",
+      workflow: { workflowId: staleWorkflow, state: "stale" },
+    });
+    await writeFile(join(repo, "sum.js"), "export const sum=(a,b)=>a+b;");
+
+    const expired = await call("inspect", { workflowId: `wf_${"f".repeat(24)}` });
+    expect(expired.structuredContent).toMatchObject({ status: "BLOCKED" });
   }, 60_000);
 
   it("explains a failure and pages through its log", async () => {
@@ -201,7 +304,7 @@ describe("traceyard mcp over stdio", () => {
     const client = new Client({ name: "stdio-test", version: "1.0.0" });
     try {
       await client.connect(transport);
-      expect((await client.listTools()).tools).toHaveLength(7);
+      expect((await client.listTools()).tools).toHaveLength(9);
       const result = (await client.callTool({
         name: "reproduce",
         arguments: { testPath: "sum.test.js", commit: broken },

@@ -11,6 +11,7 @@ const javascriptTestInput = [
   /\.(?:test|spec|fixture)\.[cm]?[jt]sx?$/i,
   /(?:^|\/)(?:__(?:tests|fixtures|snapshots|mocks)__|tests?|fixtures?)\//i,
   /\.snap$/i,
+  /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?)$/i,
   // Runner configuration and workspaces.
   /(?:^|\/)(?:vitest|vite|jest)\.(?:config|workspace)(?:\.[^/]+)?\.(?:[cm]?[jt]s|json)$/i,
   /(?:^|\/)vitest\.(?:projects?)\.[cm]?[jt]s$/i,
