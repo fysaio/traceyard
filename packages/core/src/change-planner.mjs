@@ -237,6 +237,8 @@ export function planChangedChecks(index, profile, changedPaths, options = {}) {
       const lock = profile.prerequisites?.find((item) => item.name === "lockfile");
       if (lock && lock.status !== "present")
         prereqs.push("A supported lockfile is not confirmed by the capability profile.");
+      // This is an ordinal heuristic for ranking and disclosure, not a calibrated
+      // probability that the test is affected.
       const confidence =
         scope === "direct"
           ? 0.99
@@ -334,6 +336,8 @@ export function planChangedChecks(index, profile, changedPaths, options = {}) {
           prerequisites: prereqs,
           cost: "medium",
           latency: "moderate",
+          // Keep the numeric contract for compatibility; these values are not
+          // calibrated probabilities.
           confidence: scope === "structural" ? 0.62 : scope === "workspace" ? 0.56 : 0.3,
           invocation: { kind: "package-script", script, packageManager: manager },
         });

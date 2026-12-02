@@ -167,6 +167,19 @@ async function lastRepro(stateDir) {
   }
 }
 
+async function lastWorkflowTest(stateDir) {
+  const workflow = await latestWorkflow(stateDir);
+  if (!workflow) return null;
+  const execution = [...workflow.executions]
+    .reverse()
+    .find((item) => item.phase === "run" && item.checkId);
+  if (!execution) return null;
+  const check = workflow.plan.selected.find((item) => item.id === execution.checkId);
+  return check?.invocation?.kind === "test-file"
+    ? { path: check.invocation.path, case: null, last: null }
+    : null;
+}
+
 function testArgument(value, cwd, root) {
   if (!value) return null;
   const path = relative(root, resolve(cwd, value)).split("\\").join("/");
@@ -521,6 +534,9 @@ async function defaultTest(ctx) {
   const explicit = testArgument(ctx.testInput, ctx.cwd, ctx.root);
   const last = await lastRepro(ctx.stateDir);
   if (explicit) return { path: explicit, case: ctx.values.case ?? null, last };
+  if (last?.test) return { path: last.test, case: ctx.values.case ?? last.case ?? null, last };
+  const planned = await lastWorkflowTest(ctx.stateDir);
+  if (planned) return { path: planned.path, case: ctx.values.case ?? planned.case, last: null };
   if (!last?.test)
     throw new UsageError(
       "Pass the test file, or run `traceyard repro <test>` first so Traceyard remembers it.",
@@ -940,9 +956,36 @@ async function guard(ctx) {
       verdict = guardRecheckVerdict({ recheck: checked.verdict, test, baseline, head });
     }
   }
+  const savedWorkflow = await latestWorkflow(ctx.stateDir);
+  const guardEvidence = runs.find((run) => run.role === "candidate") ?? runs.at(-1);
+  const guardTest = found ? receiptTest(found.receipt) : null;
+  const guardCheck = savedWorkflow?.plan.selected.find(
+    (check) =>
+      check.kind === "test" &&
+      check.invocation.kind === "test-file" &&
+      guardTest &&
+      check.invocation.path === guardTest.path,
+  );
+  if (savedWorkflow && guardCheck && guardEvidence?.evidenceId) {
+    await appendWorkflowExecution(ctx.stateDir, savedWorkflow.workflowId, {
+      phase: "guard",
+      checkId: guardCheck.id,
+      evidenceId: guardEvidence.evidenceId,
+      verdict: verdict.verdict,
+      runStatus: guardEvidence.status,
+      state: "completed",
+      revision: {
+        commit: guardEvidence.commit,
+        worktreeFingerprint: savedWorkflow.identity.worktreeFingerprint,
+        provisional: true,
+        complete: savedWorkflow.identity.worktreeComplete,
+        inputFingerprint: savedWorkflow.identity.inputFingerprint,
+      },
+    });
+  }
   return {
     ...verdict,
-    test: found ? receiptTest(found.receipt) : null,
+    test: guardTest,
     runs,
     ...(changedTests ? { changedTests } : {}),
     ...(found

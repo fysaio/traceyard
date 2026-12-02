@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { discoverRepository } from "../../core/src/capabilities.mjs";
 import { fingerprint } from "../../core/src/evidence.mjs";
 import { planChangedChecks } from "../../core/src/change-planner.mjs";
@@ -21,6 +21,10 @@ const SESSION_STATES = new Set([
   "completed",
 ]);
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
+const comparableRoot = (value) => {
+  const normalized = resolve(value).replace(/[\\/]+$/, "");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+};
 const plansDirectory = (stateDir) => join(stateDir, "workflows");
 const recordPath = (stateDir, workflowId) => join(plansDirectory(stateDir), workflowId + ".json");
 const validWorkflowId = (value) => /^wf_[a-f0-9]{24}$/.test(value ?? "");
@@ -54,7 +58,7 @@ async function chooseBase(root, requestedBase) {
 
 async function currentInputs({ root, baseCommit }) {
   const actualRoot = await repositoryRoot(root);
-  if (!actualRoot || actualRoot !== root)
+  if (!actualRoot || comparableRoot(actualRoot) !== comparableRoot(root))
     throw new Error("The workflow repository root changed; start a new plan from the repository root.");
   const [treeBefore, index, head, github, status] = await Promise.all([
     worktreeSnapshot(root),

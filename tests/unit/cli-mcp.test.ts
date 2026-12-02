@@ -144,7 +144,14 @@ describe("traceyard mcp", () => {
     const planned = await call("plan", { base: broken });
     const workflow = planned.structuredContent!.workflow as {
       workflowId: string;
-      plan: { checks: { decision: string; id: string; kind: string; invocation: { kind: string; runner?: string | null } }[] };
+      plan: {
+        checks: {
+          decision: string;
+          id: string;
+          kind: string;
+          invocation: { kind: string; runner?: string | null };
+        }[];
+      };
     };
     const selected = workflow.plan.checks.find(
       (check) =>
@@ -158,6 +165,7 @@ describe("traceyard mcp", () => {
     const run = await call("run", { workflowId: workflow.workflowId, checkId: selected!.id });
     expect(run.structuredContent).toMatchObject({ status: "PASSED", tool: "run" });
     const runEvidenceId = (run.structuredContent!.runs as { evidenceId: string }[])[0]!.evidenceId;
+    await rm(join(repo, ".traceyard", "last-repro.json"), { force: true });
     const inspectedRun = await call("inspect", { evidenceId: runEvidenceId });
     expect(inspectedRun.structuredContent).toMatchObject({
       status: "AVAILABLE",
@@ -172,11 +180,19 @@ describe("traceyard mcp", () => {
         ]),
       },
     });
-    const firstSurfacePage = await call("inspect", { workflowId: workflow.workflowId, surfaceLimit: 1 });
+    const firstSurfacePage = await call("inspect", {
+      workflowId: workflow.workflowId,
+      surfaceLimit: 1,
+    });
     const firstWorkflow = firstSurfacePage.structuredContent!.workflow as {
       plan: {
         affectedSurfaceCount: number;
-        affectedSurfacePage: { offset: number; limit: number; total: number; nextOffset: number | null };
+        affectedSurfacePage: {
+          offset: number;
+          limit: number;
+          total: number;
+          nextOffset: number | null;
+        };
         affectedSurfaces: { path: string }[];
       };
     };
@@ -198,8 +214,10 @@ describe("traceyard mcp", () => {
       );
     }
 
-    const verified = await call("verify");
+    const verified = await call("verify", { before: broken });
     expect(verified.structuredContent).toMatchObject({ status: "FIXED", tool: "verify" });
+    const guarded = await call("guard");
+    expect(guarded.structuredContent).toMatchObject({ status: "FIXED", tool: "guard" });
     const inspectedPlan = await call("inspect", { workflowId: workflow.workflowId });
     expect(inspectedPlan.structuredContent).toMatchObject({
       workflow: {
@@ -217,13 +235,26 @@ describe("traceyard mcp", () => {
               exactPlannedCommit: true,
             }),
           }),
+          expect.objectContaining({
+            phase: "guard",
+            checkId: selected!.id,
+            evidenceId: expect.any(String),
+            revision: expect.objectContaining({
+              commit: fixed,
+              inputFingerprint: expect.any(String),
+            }),
+          }),
         ]),
       },
     });
 
     const stalePlan = await call("plan", { base: broken });
-    const staleWorkflow = (stalePlan.structuredContent!.workflow as { workflowId: string }).workflowId;
-    await writeFile(join(repo, "sum.js"), "export const sum=(a,b)=>a-b; // changed after planning\n");
+    const staleWorkflow = (stalePlan.structuredContent!.workflow as { workflowId: string })
+      .workflowId;
+    await writeFile(
+      join(repo, "sum.js"),
+      "export const sum=(a,b)=>a-b; // changed after planning\n",
+    );
     const staleRun = await call("run", { workflowId: staleWorkflow });
     expect(staleRun.structuredContent).toMatchObject({
       status: "INCONCLUSIVE",
