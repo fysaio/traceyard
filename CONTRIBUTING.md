@@ -2,6 +2,8 @@
 
 A good first contribution is a reproducible report or a small fix. Browse the [good first issues](https://github.com/fysaio/traceyard/labels/good%20first%20issue), or [open an issue](https://github.com/fysaio/traceyard/issues/new) with what you did, what you expected, and what happened. Include the test command or a small public sample when you can. Use synthetic data and keep credentials out of logs and screenshots.
 
+For a complete credential-free repair loop, follow the [canonical contributor fixture](examples/contributor-fixture/README.md). It is the single npm/Vitest example: it creates a temporary Git repository, reproduces a broken commit, verifies a source-only repair, and inspects focused evidence without a hosted account or package publish.
+
 ## Local setup
 
 TraceYard requires Node.js 22.12.0 or newer and npm.

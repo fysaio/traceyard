@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added a credential-free [contributor fixture](examples/contributor-fixture/README.md) that creates broken and repaired npm/Vitest commits and verifies focused evidence locally.
+- Expanded the adversarial evidence audit with an explicit expected-check policy boundary fixture; absent repository-required checks remain unproven until an authoritative set is supplied.
+- Release verification retries npm package availability for a bounded 50 seconds and still fails visibly when the requested version never appears.
+
 ## 0.1.1
 
 - Lockfiles download from `registry.npmjs.org` instead of a third-party mirror, so a clean `npm ci` no longer depends on it. Package versions and integrity hashes are unchanged.
