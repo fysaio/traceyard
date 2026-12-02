@@ -47,4 +47,24 @@ describe("npm availability verification", () => {
       }),
     ).rejects.toThrow(/expected 0\.1\.1/);
   });
+
+  it("retries timed-out requests with a per-attempt timeout and then fails", async () => {
+    const sleep = vi.fn(async () => {});
+    const run = vi.fn(async (_command, _args, options) => {
+      expect(options).toEqual({ timeout: 7 });
+      throw Object.assign(new Error("The npm request timed out"), { code: "ETIMEDOUT" });
+    });
+    await expect(
+      verifyNpmAvailability({
+        version: "9.9.9",
+        attempts: 2,
+        delayMs: 3,
+        requestTimeoutMs: 7,
+        sleep,
+        run,
+      }),
+    ).rejects.toThrow(/not available after 2 attempt\(s\).*timed out/);
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(sleep).toHaveBeenCalledWith(3);
+  });
 });

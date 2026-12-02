@@ -27,7 +27,7 @@ Traceyard can reproduce that exact failure from the checkout (replace `$TRACEYAR
 
 ```sh
 TRACEYARD=/path/to/traceyard
-node "$TRACEYARD/packages/cli/bin/traceyard.mjs" reproduce sum.test.js --at "$broken" --repo "$fixture" --json
+node "$TRACEYARD/packages/cli/bin/traceyard.mjs" repro sum.test.js --at "$broken" --repo "$fixture" --json
 ```
 
 The result must report `REPRODUCED` for `sum.test.js` at the printed broken SHA.
