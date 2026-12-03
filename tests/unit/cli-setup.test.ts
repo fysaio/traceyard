@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import { main } from "../../packages/cli/src/main.mjs";
 import { setupTraceyard, TRACEYARD_RULE } from "../../packages/cli/src/setup.mjs";
@@ -27,7 +28,10 @@ async function invoke(args: string[], env: Record<string, string | undefined>) {
     { stdout: (line) => stdout.push(line), stderr: (line) => stderr.push(line) },
     { env },
   );
-  expect(stdout).toHaveLength(1);
+  if (stdout.length !== 1)
+    throw new Error(
+      `Expected one JSON output line, got ${stdout.length} (exit ${code}). stderr: ${stderr.join("\n") || "(empty)"}`,
+    );
   return { code, result: JSON.parse(stdout[0]!) as Record<string, unknown>, stderr };
 }
 
@@ -147,7 +151,7 @@ describe("traceyard setup", () => {
     const app = join(repository, "packages", "app");
     await mkdir(app, { recursive: true });
     const vitest = resolve("node_modules/vitest/vitest.mjs");
-    const vitestApi = `file://${resolve("node_modules/vitest/dist/index.js")}`;
+    const vitestApi = pathToFileURL(resolve("node_modules/vitest/dist/index.js")).href;
     const testCommand = `node ${JSON.stringify(vitest)} run`;
     await writeFile(
       join(repository, "package.json"),
