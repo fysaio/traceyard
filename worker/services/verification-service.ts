@@ -1,12 +1,23 @@
 import { investigationRequestSchema } from "../../shared/contracts/investigations";
 import type { InvestigationReport } from "../../shared/contracts/investigation-execution";
-import type { Verification, VerificationRun } from "../../shared/contracts/verification";
+import {
+  requiredCheckPolicyReferenceSchema,
+  type Verification,
+  type VerificationRequest,
+  type VerificationRun,
+} from "../../shared/contracts/verification";
+import {
+  canonicalJson,
+  requiredCheckPolicyBindingSchema,
+  type EvidenceScope,
+  type RequiredCheckPolicyBinding,
+} from "../../shared/contracts/evidence";
 import { createInvestigation, getInvestigation } from "./investigation-service";
 import {
   investigationPolicyFingerprint,
   startInvestigationExecution,
 } from "./investigation-execution";
-import { githubRequest } from "../repositories/github";
+import { githubRequest, resolveRequiredCheckPolicy } from "../repositories/github";
 import { badRequest, conflict, notFound } from "../api/errors";
 import { randomId, sha256Hex } from "../lib/crypto";
 import { getRecording } from "./recording-service";
@@ -137,7 +148,9 @@ function readPolicyFingerprint(attempt: Attempt | null): string | null {
 }
 function readRunnerSettingsFingerprint(attempt: Attempt | null): string | null {
   try {
-    const value = attempt?.plan_json ? JSON.parse(attempt.plan_json).runnerSettingsFingerprint : null;
+    const value = attempt?.plan_json
+      ? JSON.parse(attempt.plan_json).runnerSettingsFingerprint
+      : null;
     return typeof value === "string" && /^[a-f0-9]{64}$/.test(value) ? value : null;
   } catch {
     return null;
@@ -204,11 +217,13 @@ async function compareTrees(
   return { changed: changed.slice(0, 1000), incomplete: changed.length > 1000 };
 }
 export async function getVerification(
-  db: D1Database,
+  env: Env,
   userId: string,
   projectId: string,
   id: string,
+  fetcher: typeof fetch = fetch,
 ): Promise<Verification> {
+  const db = env.DB;
   const row = await db
     .prepare("SELECT * FROM investigation_verifications WHERE id=? AND project_id=?")
     .bind(id, projectId)
@@ -221,10 +236,65 @@ export async function getVerification(
       limitations_json: string;
       baseline_request_id: string | null;
       comparison_incomplete: number;
+      scope: string;
+      required_check_policy_ref_json: string | null;
+      required_check_policy_binding_json: string | null;
       created_at: string;
     }>();
   if (!row) throw notFound("Verification not found.");
+  const scope = row.scope as EvidenceScope;
+  const reference = (() => {
+    try {
+      const parsed = requiredCheckPolicyReferenceSchema.safeParse(
+        row.required_check_policy_ref_json ? JSON.parse(row.required_check_policy_ref_json) : null,
+      );
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  })();
+  const storedPolicy = (() => {
+    try {
+      const parsed = requiredCheckPolicyBindingSchema.safeParse(
+        row.required_check_policy_binding_json
+          ? JSON.parse(row.required_check_policy_binding_json)
+          : null,
+      );
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  })();
   const candidate = await getInvestigation(db, userId, projectId, row.candidate_id);
+  let requiredPolicyStale = false;
+  if (scope === "REQUIRED") {
+    let currentPolicy: RequiredCheckPolicyBinding | null = null;
+    if (reference && storedPolicy && storedPolicy.candidateCommit === row.candidate_commit) {
+      const repository = await db
+        .prepare("SELECT full_name,installation_id FROM project_repositories WHERE project_id=?")
+        .bind(projectId)
+        .first<{ full_name: string; installation_id: number | null }>();
+      if (repository?.installation_id) {
+        try {
+          currentPolicy = await resolveRequiredCheckPolicy(
+            env,
+            repository.installation_id,
+            repository.full_name,
+            reference,
+            row.candidate_commit,
+            fetcher,
+          );
+        } catch {
+          currentPolicy = null;
+        }
+      }
+    }
+    requiredPolicyStale =
+      !reference ||
+      !storedPolicy ||
+      !currentPolicy ||
+      canonicalJson(storedPolicy) !== canonicalJson(currentPolicy);
+  }
   const [original, rerun] = await Promise.all([
     baselineAttempt(db, row.baseline_id, row.baseline_request_id, row.created_at),
     latestCandidateAttempt(db, row.candidate_id),
@@ -343,6 +413,18 @@ export async function getVerification(
         "The baseline reproduced the failure and the same test file passed at the candidate commit. The comparison found no changed tests or fixtures. This result covers the recorded conditions.";
     }
   }
+  if (scope === "REQUIRED") {
+    verdict = "INCONCLUSIVE";
+    label = "Inconclusive";
+    summary = requiredPolicyStale
+      ? "The required-check ruleset could not be resolved or no longer matches the stored policy snapshot. No required-check pass is available."
+      : "This runner collected only the selected test, not the repository's complete required-check set. No required-check pass is available.";
+  } else if (scope === "FULL") {
+    verdict = "INCONCLUSIVE";
+    label = "Inconclusive";
+    summary =
+      "FULL verification is unsupported until a separate repository-owned full-suite policy is declared and resolved.";
+  }
   const limitations = JSON.parse(row.limitations_json) as string[];
   if (configChange.unknown)
     limitations.push(
@@ -367,10 +449,17 @@ export async function getVerification(
     limitations.push(
       `${report.coverage.omittedTests} related test file(s) were outside the execution budget.`,
     );
+  if (scope === "REQUIRED" && storedPolicy)
+    limitations.push(
+      `Required contexts not collected: ${storedPolicy.expectedCheckIds.join(", ")}.`,
+    );
   const evidence = await verificationEnvelope({
     id: row.id,
     repository: candidate.snapshot.repository ?? null,
     candidateCommit: row.candidate_commit,
+    scope,
+    requiredCheckPolicy: storedPolicy,
+    requiredPolicyStale,
     createdAt: row.created_at,
     verdict,
     summary,
@@ -400,6 +489,7 @@ export async function getVerification(
     baselineId: row.baseline_id,
     candidateId: row.candidate_id,
     candidateCommit: row.candidate_commit,
+    scope,
     verdict,
     label,
     baselineRun,
@@ -425,21 +515,49 @@ export async function createVerification(
   commit: string,
   requestKey?: string,
   fetcher: typeof fetch = fetch,
+  request: Partial<Pick<VerificationRequest, "scope" | "requiredCheckPolicy">> = {},
 ) {
   const baseline = await getInvestigation(env.DB, userId, projectId, baselineId);
+  const scope = request.scope ?? "FOCUSED";
+  const policyReference =
+    scope === "REQUIRED" && request.requiredCheckPolicy
+      ? requiredCheckPolicyReferenceSchema.parse(request.requiredCheckPolicy)
+      : null;
+  if (scope === "REQUIRED" && !policyReference)
+    throw badRequest(
+      "REQUIRED_POLICY_REFERENCE_REQUIRED",
+      "REQUIRED verification must reference a repository GitHub ruleset and target ref.",
+    );
+  if (scope !== "REQUIRED" && request.requiredCheckPolicy)
+    throw badRequest(
+      "REQUIRED_POLICY_SCOPE_MISMATCH",
+      "A ruleset reference is only valid for REQUIRED verification.",
+    );
   const key = requestKey ?? `${baselineId}-${commit}`;
   const previous = await env.DB.prepare(
-    "SELECT id,candidate_commit,baseline_id FROM investigation_verifications WHERE project_id=? AND request_key=?",
+    "SELECT id,candidate_commit,baseline_id,scope,required_check_policy_ref_json FROM investigation_verifications WHERE project_id=? AND request_key=?",
   )
     .bind(projectId, key)
-    .first<{ id: string; candidate_commit: string; baseline_id: string }>();
+    .first<{
+      id: string;
+      candidate_commit: string;
+      baseline_id: string;
+      scope: string;
+      required_check_policy_ref_json: string | null;
+    }>();
   if (previous) {
-    if (previous.candidate_commit !== commit || previous.baseline_id !== baselineId)
+    if (
+      previous.candidate_commit !== commit ||
+      previous.baseline_id !== baselineId ||
+      previous.scope !== scope ||
+      previous.required_check_policy_ref_json !==
+        (policyReference ? JSON.stringify(policyReference) : null)
+    )
       throw conflict(
         "VERIFICATION_REQUEST_REUSED",
         "This key belongs to a different verification.",
       );
-    return getVerification(env.DB, userId, projectId, previous.id);
+    return getVerification(env, userId, projectId, previous.id, fetcher);
   }
   const original = await env.DB.prepare(
     "SELECT id,status,report_json FROM investigation_attempts WHERE investigation_id=? ORDER BY rowid DESC LIMIT 1",
@@ -477,6 +595,21 @@ export async function createVerification(
       "BASELINE_REPOSITORY_MISMATCH",
       "The baseline does not identify the currently connected repository; it cannot be reused for this verification.",
     );
+  let policyBinding: RequiredCheckPolicyBinding | null = null;
+  if (scope === "REQUIRED" && policyReference) {
+    try {
+      policyBinding = await resolveRequiredCheckPolicy(
+        env,
+        repo.installation_id,
+        repo.full_name,
+        policyReference,
+        commit,
+        fetcher,
+      );
+    } catch {
+      policyBinding = null;
+    }
+  }
   const comparison = await githubRequest<{
     status: string;
     merge_base_commit?: { sha: string };
@@ -510,6 +643,16 @@ export async function createVerification(
     : await compareTrees(env, repo.installation_id, repo.full_name, report.commit, commit, fetcher);
   const changed = compared.changed;
   const limitations = ["Verification covers the recorded test file and execution conditions."];
+  if (scope === "REQUIRED")
+    limitations.push(
+      policyBinding
+        ? "The selected-test runner does not collect the repository's complete required-check set."
+        : "The requested required-check ruleset could not be resolved; no REQUIRED_PASS is available.",
+    );
+  if (scope === "FULL")
+    limitations.push(
+      "FULL verification is unsupported until a separate repository-owned full-suite policy is declared and resolved.",
+    );
   if (compared.incomplete)
     limitations.push("GitHub did not return a complete changed-file comparison.");
   const candidate = await createInvestigation(
@@ -529,7 +672,7 @@ export async function createVerification(
   );
   const id = randomId("ver");
   await env.DB.prepare(
-    "INSERT INTO investigation_verifications(id,project_id,baseline_id,candidate_id,request_key,candidate_commit,changed_files_json,limitations_json,created_at,baseline_request_id,comparison_incomplete) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,request_key) DO NOTHING",
+    "INSERT INTO investigation_verifications(id,project_id,baseline_id,candidate_id,request_key,candidate_commit,changed_files_json,limitations_json,created_at,baseline_request_id,comparison_incomplete,scope,required_check_policy_ref_json,required_check_policy_binding_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,request_key) DO NOTHING",
   )
     .bind(
       id,
@@ -543,6 +686,9 @@ export async function createVerification(
       nowIso(),
       report.requestId,
       Number(compared.incomplete),
+      scope,
+      policyReference ? JSON.stringify(policyReference) : null,
+      policyBinding ? JSON.stringify(policyBinding) : null,
     )
     .run();
   const retained = await env.DB.prepare(
@@ -569,5 +715,5 @@ export async function createVerification(
     },
     fetcher,
   );
-  return getVerification(env.DB, userId, projectId, retained!.id);
+  return getVerification(env, userId, projectId, retained!.id, fetcher);
 }

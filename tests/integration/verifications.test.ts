@@ -116,6 +116,44 @@ function github(files: string[], status = "ahead"): typeof fetch {
     throw Error("Unexpected GitHub request: " + path);
   };
 }
+function githubWithRules(files: string[], requiredChecks: string[]): typeof fetch {
+  const checks = requiredChecks.map((context) => ({ context, integration_id: null }));
+  const ruleset = {
+    id: 28038392,
+    name: "Main PR and CI Requirements",
+    target: "branch",
+    source: "verify-owner/app",
+    enforcement: "active",
+    conditions: { ref_name: { include: ["refs/heads/main"], exclude: [] } },
+    rules: [
+      {
+        type: "required_status_checks",
+        parameters: { required_status_checks: checks },
+      },
+    ],
+  };
+  return async (input) => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/access_tokens")) return Response.json({ token: "fixture" });
+    if (path.endsWith("/rules/branches/main"))
+      return Response.json([
+        {
+          type: "required_status_checks",
+          parameters: { required_status_checks: checks },
+          ruleset_source_type: "Repository",
+          ruleset_source: "verify-owner/app",
+          ruleset_id: 28038392,
+        },
+      ]);
+    if (path.endsWith("/rulesets/28038392")) return Response.json(ruleset);
+    if (path.includes("/compare/"))
+      return Response.json({
+        status: "ahead",
+        files: files.map((filename) => ({ filename, status: "modified" })),
+      });
+    throw Error("Unexpected GitHub request: " + path);
+  };
+}
 async function complete(
   a: Awaited<ReturnType<typeof fixture>>,
   candidateId: string,
@@ -149,7 +187,9 @@ async function complete(
 describe("repair verification", () => {
   it("refuses to reuse a baseline after the project is connected to another repository", async () => {
     const a = await fixture();
-    await env.DB.prepare("UPDATE project_repositories SET full_name='verify-owner/other' WHERE project_id=?")
+    await env.DB.prepare(
+      "UPDATE project_repositories SET full_name='verify-owner/other' WHERE project_id=?",
+    )
       .bind(a.projectId)
       .run();
     await expect(
@@ -210,10 +250,12 @@ describe("repair verification", () => {
       .first<{ id: string; request_id: string }>();
     expect(latest?.id).toBeTruthy();
     await env.DB.batch([
-      env.DB.prepare("UPDATE repository_check_requests SET runner_id='local-candidate' WHERE id=?").bind(
-        latest!.request_id,
+      env.DB.prepare(
+        "UPDATE repository_check_requests SET runner_id='local-candidate' WHERE id=?",
+      ).bind(latest!.request_id),
+      env.DB.prepare("UPDATE investigation_attempts SET status='QUEUED' WHERE id=?").bind(
+        latest!.id,
       ),
-      env.DB.prepare("UPDATE investigation_attempts SET status='QUEUED' WHERE id=?").bind(latest!.id),
       env.DB.prepare("UPDATE investigations SET status='EXECUTING' WHERE id=?").bind(v.candidateId),
     ]);
     await recordInvestigationReport(env.DB, a.projectId, v.candidateId, {
@@ -227,7 +269,7 @@ describe("repair verification", () => {
       message: "Retry passed",
       exitCode: 0,
     });
-    expect(await getVerification(env.DB, a.userId, a.projectId, v.id)).toMatchObject({
+    expect(await getVerification(configured, a.userId, a.projectId, v.id)).toMatchObject({
       verdict: "PASSED",
       candidateRun: { commit: "b".repeat(40), status: "SUCCEEDED" },
     });
@@ -264,7 +306,7 @@ describe("repair verification", () => {
     );
     expect(again.id).toBe(v.id);
     await complete(a, v.candidateId);
-    expect(await getVerification(env.DB, a.userId, a.projectId, v.id)).toMatchObject({
+    expect(await getVerification(configured, a.userId, a.projectId, v.id)).toMatchObject({
       verdict: "PASSED",
       label: "Confirmed",
       baselineRun: { commit: a.report.commit, status: "FAILED" },
@@ -307,7 +349,7 @@ describe("repair verification", () => {
         "2026-11-19T22:00:00Z",
       )
       .run();
-    expect(await getVerification(env.DB, a.userId, a.projectId, v.id)).toMatchObject({
+    expect(await getVerification(configured, a.userId, a.projectId, v.id)).toMatchObject({
       label: "Confirmed",
       baselineRun: { status: "FAILED" },
     });
@@ -324,7 +366,7 @@ describe("repair verification", () => {
         github(["sum.test.ts"]),
       );
     await complete(a, v.candidateId);
-    const result = await getVerification(env.DB, a.userId, a.projectId, v.id);
+    const result = await getVerification(configured, a.userId, a.projectId, v.id);
     expect(result.verdict).toBe("REVIEW_TEST_CHANGES");
     expect(result.evidence).toMatchObject({ state: "COMPLETED", claim: "INCONCLUSIVE" });
     expect(result.evidence.checks).toContainEqual({
@@ -348,7 +390,7 @@ describe("repair verification", () => {
         github(["package.json", "lenient.js", "boot.js"]),
       );
     await complete(a, v.candidateId, { runnerConfig: "2".repeat(64) });
-    const result = await getVerification(env.DB, a.userId, a.projectId, v.id);
+    const result = await getVerification(configured, a.userId, a.projectId, v.id);
     expect(result.verdict).toBe("REVIEW_TEST_CHANGES");
     expect(result.changedTests).toEqual(["package.json"]);
     expect(result.evidence.claim).toBe("INCONCLUSIVE");
@@ -374,7 +416,7 @@ describe("repair verification", () => {
       github(["sum.ts"]),
     );
     await complete(a, v.candidateId);
-    const result = await getVerification(env.DB, a.userId, a.projectId, v.id);
+    const result = await getVerification(configured, a.userId, a.projectId, v.id);
     expect(result.verdict).toBe("INCONCLUSIVE");
     expect(result.evidence.claim).toBe("INCONCLUSIVE");
     expect(result.evidence.checks).toContainEqual({
@@ -395,7 +437,7 @@ describe("repair verification", () => {
         github(["sum.ts", "package-lock.json"]),
       );
     await complete(a, v.candidateId);
-    const result = await getVerification(env.DB, a.userId, a.projectId, v.id);
+    const result = await getVerification(configured, a.userId, a.projectId, v.id);
     expect(result.verdict).toBe("REVIEW_TEST_CHANGES");
     expect(result.changedTests).toEqual(["package-lock.json"]);
     expect(result.evidence.claim).toBe("INCONCLUSIVE");
@@ -412,7 +454,7 @@ describe("repair verification", () => {
         github(["sum.ts", "vitest.setup.ts", "vitest.config.ts"]),
       );
     await complete(a, v.candidateId);
-    const result = await getVerification(env.DB, a.userId, a.projectId, v.id);
+    const result = await getVerification(configured, a.userId, a.projectId, v.id);
     expect(result.verdict).toBe("REVIEW_TEST_CHANGES");
     expect(result.changedTests).toEqual(["vitest.setup.ts", "vitest.config.ts"]);
   });
@@ -428,7 +470,7 @@ describe("repair verification", () => {
         github(["sum.ts"]),
       );
     await complete(a, v.candidateId, { runnerConfig: "2".repeat(64) });
-    const result = await getVerification(env.DB, a.userId, a.projectId, v.id);
+    const result = await getVerification(configured, a.userId, a.projectId, v.id);
     expect(result.verdict).toBe("INCONCLUSIVE");
     expect(result.limitations.join(" ")).toContain("runner configuration");
     expect(result.evidence.claim).toBe("INCONCLUSIVE");
@@ -445,7 +487,7 @@ describe("repair verification", () => {
         github(["sum.ts"]),
       );
     await complete(a, v.candidateId, { nodeVersion: "v23.0.0" });
-    const result = await getVerification(env.DB, a.userId, a.projectId, v.id);
+    const result = await getVerification(configured, a.userId, a.projectId, v.id);
     expect(result.verdict).toBe("INCONCLUSIVE");
     expect(result.evidence.claim).toBe("INCONCLUSIVE");
     expect(result.evidence.checks).toContainEqual({
@@ -471,7 +513,7 @@ describe("repair verification", () => {
       .bind(a.baseline.id)
       .run();
     await complete(a, v.candidateId);
-    const result = await getVerification(env.DB, a.userId, a.projectId, v.id);
+    const result = await getVerification(configured, a.userId, a.projectId, v.id);
     expect(result.verdict).toBe("INCONCLUSIVE");
     expect(result.evidence.claim).toBe("INCONCLUSIVE");
     expect(result.evidence.checks).toContainEqual({
@@ -492,7 +534,7 @@ describe("repair verification", () => {
         github(["sum.ts", "package.json"]),
       );
     await complete(b, w.candidateId, { runnerConfig: "2".repeat(64) });
-    const flagged = await getVerification(env.DB, b.userId, b.projectId, w.id);
+    const flagged = await getVerification(configured, b.userId, b.projectId, w.id);
     expect(flagged.verdict).toBe("REVIEW_TEST_CHANGES");
     expect(flagged.changedTests).toEqual(["package.json"]);
   });
@@ -508,7 +550,7 @@ describe("repair verification", () => {
         github(Array.from({ length: 300 }, (_, n) => `source-${n}.ts`)),
       );
     await complete(a, v.candidateId);
-    const result = await getVerification(env.DB, a.userId, a.projectId, v.id);
+    const result = await getVerification(configured, a.userId, a.projectId, v.id);
     expect(result.verdict).toBe("INCONCLUSIVE");
     expect(result.summary).toContain("incomplete");
     expect(result.evidence.claim).toBe("INCONCLUSIVE");
@@ -551,5 +593,133 @@ describe("repair verification", () => {
         github(["sum.ts"]),
       ),
     ).rejects.toThrow("different verification");
+  });
+  it("binds REQUIRED evidence to the requested ruleset and never treats selected-test coverage as green", async () => {
+    const a = await fixture(),
+      request = {
+        scope: "REQUIRED" as const,
+        requiredCheckPolicy: {
+          source: "GITHUB_RULESET" as const,
+          rulesetId: 28038392,
+          targetRef: "refs/heads/main",
+        },
+      },
+      fetcher = githubWithRules(["sum.ts"], ["integration", "unit"]),
+      v = await createVerification(
+        configured,
+        a.userId,
+        a.projectId,
+        a.baseline.id,
+        "b".repeat(40),
+        "required-request",
+        fetcher,
+        request,
+      );
+    expect(v).toMatchObject({ scope: "REQUIRED", verdict: "INCONCLUSIVE", label: "Inconclusive" });
+    expect(v.evidence).toMatchObject({
+      scope: "REQUIRED",
+      claim: "INCONCLUSIVE",
+      requiredCheckPolicy: {
+        source: "GITHUB_RULESET",
+        rulesetId: 28038392,
+        targetRef: "refs/heads/main",
+        candidateCommit: "b".repeat(40),
+        expectedCheckIds: ["integration", "unit"],
+      },
+    });
+    expect(v.evidence.requiredCheckPolicy?.configurationFingerprint).toMatch(/^[a-f0-9]{64}$/);
+    expect(v.limitations.join(" ")).toContain("Required contexts not collected: integration, unit");
+    expect(v.evidence.checks.some((check) => check.required)).toBe(false);
+    await expect(
+      createVerification(
+        configured,
+        a.userId,
+        a.projectId,
+        a.baseline.id,
+        "b".repeat(40),
+        "required-request",
+        fetcher,
+        {
+          ...request,
+          requiredCheckPolicy: { ...request.requiredCheckPolicy, rulesetId: 28038393 },
+        },
+      ),
+    ).rejects.toMatchObject({ code: "VERIFICATION_REQUEST_REUSED" });
+  });
+  it("marks REQUIRED evidence stale when the resolved ruleset configuration changes", async () => {
+    const a = await fixture(),
+      request = {
+        scope: "REQUIRED" as const,
+        requiredCheckPolicy: {
+          source: "GITHUB_RULESET" as const,
+          rulesetId: 28038392,
+          targetRef: "refs/heads/main",
+        },
+      },
+      v = await createVerification(
+        configured,
+        a.userId,
+        a.projectId,
+        a.baseline.id,
+        "b".repeat(40),
+        "ruleset-change",
+        githubWithRules(["sum.ts"], ["integration", "unit"]),
+        request,
+      );
+    const changed = await getVerification(
+      configured,
+      a.userId,
+      a.projectId,
+      v.id,
+      githubWithRules(["sum.ts"], ["integration", "unit", "release"]),
+    );
+    expect(changed).toMatchObject({ scope: "REQUIRED", verdict: "INCONCLUSIVE" });
+    expect(changed.evidence).toMatchObject({ state: "STALE", claim: "INCONCLUSIVE" });
+    expect(changed.evidence.limitations.join(" ")).toContain(
+      "ruleset changed or could not be resolved",
+    );
+    expect(changed.evidence.requiredCheckPolicy?.expectedCheckIds).toEqual(["integration", "unit"]);
+  });
+  it("keeps FULL verification unsupported and non-passing", async () => {
+    const a = await fixture(),
+      v = await createVerification(
+        configured,
+        a.userId,
+        a.projectId,
+        a.baseline.id,
+        "b".repeat(40),
+        "full-request",
+        github(["sum.ts"]),
+        { scope: "FULL" },
+      );
+    expect(v).toMatchObject({ scope: "FULL", verdict: "INCONCLUSIVE", label: "Inconclusive" });
+    expect(v.evidence).toMatchObject({ scope: "FULL", claim: "INCONCLUSIVE" });
+    expect(v.evidence.limitations.join(" ")).toContain(
+      "separate repository-owned full-suite policy",
+    );
+  });
+  it("does not infer a required-check set when the referenced ruleset is unresolved", async () => {
+    const a = await fixture(),
+      v = await createVerification(
+        configured,
+        a.userId,
+        a.projectId,
+        a.baseline.id,
+        "b".repeat(40),
+        "unknown-ruleset",
+        githubWithRules(["sum.ts"], ["integration", "unit"]),
+        {
+          scope: "REQUIRED",
+          requiredCheckPolicy: {
+            source: "GITHUB_RULESET",
+            rulesetId: 12345678,
+            targetRef: "refs/heads/main",
+          },
+        },
+      );
+    expect(v).toMatchObject({ scope: "REQUIRED", verdict: "INCONCLUSIVE" });
+    expect(v.evidence).toMatchObject({ state: "STALE", scope: "REQUIRED", claim: "INCONCLUSIVE" });
+    expect(v.evidence.requiredCheckPolicy).toBeUndefined();
+    expect(v.evidence.limitations.join(" ")).toContain("ruleset could not be resolved");
   });
 });

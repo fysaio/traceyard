@@ -3,6 +3,15 @@ import { deriveEvidenceOutcome, evidenceEnvelopeSchema } from "../../shared/cont
 import { investigationReportSchema } from "../../shared/contracts/investigation-execution";
 
 const fingerprint = "a".repeat(64);
+const commit = "a".repeat(40);
+const requiredPolicy = {
+  source: "GITHUB_RULESET" as const,
+  rulesetId: 28038392,
+  targetRef: "refs/heads/main",
+  candidateCommit: commit,
+  configurationFingerprint: fingerprint,
+  expectedCheckIds: ["integration", "unit"],
+};
 const base = {
   schemaVersion: 1 as const,
   evidenceId: "ev_fixture_run",
@@ -144,21 +153,127 @@ describe("versioned evidence contract", () => {
       ...base,
       scope: "REQUIRED",
       claim: "REQUIRED_PASS",
-      checks: [
-        { id: "unit", status: "PASSED", required: true },
-        { id: "integration", status: "NOT_RUN", required: true },
-      ],
+      requiredCheckPolicy: requiredPolicy,
+      checks: [{ id: "unit", status: "PASSED", required: true }],
     });
     expect(result.success).toBe(false);
   });
 
-  it("does not infer an absent check without an authoritative expected-check set", () => {
+  it("requires a repository ruleset reference for REQUIRED requests", async () => {
+    const { verificationRequestSchema } = await import("../../shared/contracts/verification");
+    expect(verificationRequestSchema.safeParse({ commit, scope: "REQUIRED" }).success).toBe(false);
+    expect(
+      verificationRequestSchema.safeParse({
+        commit,
+        scope: "REQUIRED",
+        requiredCheckPolicy: {
+          source: "GITHUB_RULESET",
+          rulesetId: 28038392,
+          targetRef: "refs/heads/main",
+        },
+      }).success,
+    ).toBe(true);
+  });
+
+  it("does not derive a required pass when an expected ruleset check is absent", () => {
     const representedChecks = [{ id: "unit", status: "PASSED" as const, required: true }];
     expect(
-      deriveEvidenceOutcome({ state: "COMPLETED", scope: "REQUIRED", checks: representedChecks }),
+      deriveEvidenceOutcome({
+        state: "COMPLETED",
+        scope: "REQUIRED",
+        checks: representedChecks,
+        commit,
+        requiredCheckPolicy: requiredPolicy,
+      }),
+    ).toEqual({ state: "COMPLETED", claim: "INCONCLUSIVE" });
+    expect(
+      evidenceEnvelopeSchema.safeParse({
+        ...base,
+        scope: "REQUIRED",
+        claim: "REQUIRED_PASS",
+        requiredCheckPolicy: requiredPolicy,
+        checks: representedChecks,
+      }).success,
+    ).toBe(false);
+  });
+
+  it("keeps absent and explicitly NOT_RUN required checks distinguishable and non-passing", () => {
+    const missing = [{ id: "unit", status: "PASSED" as const, required: true }];
+    const notRun = [...missing, { id: "integration", status: "NOT_RUN" as const, required: true }];
+    const outcome = (checks: typeof missing | typeof notRun) =>
+      deriveEvidenceOutcome({
+        state: "COMPLETED",
+        scope: "REQUIRED",
+        checks,
+        commit,
+        requiredCheckPolicy: requiredPolicy,
+      });
+    expect(outcome(missing)).toEqual({ state: "COMPLETED", claim: "INCONCLUSIVE" });
+    expect(outcome(notRun)).toEqual({ state: "COMPLETED", claim: "INCONCLUSIVE" });
+    expect(missing.some((check) => check.id === "integration")).toBe(false);
+    expect(notRun.find((check) => check.id === "integration")?.status).toBe("NOT_RUN");
+    expect(
+      evidenceEnvelopeSchema.safeParse({
+        ...base,
+        scope: "REQUIRED",
+        claim: "INCONCLUSIVE",
+        requiredCheckPolicy: requiredPolicy,
+        checks: notRun,
+        limitations: ["The integration context was explicitly marked NOT_RUN."],
+      }).success,
+    ).toBe(true);
+  });
+
+  it("derives REQUIRED_PASS only for the complete ruleset check set at the bound commit", () => {
+    const checks = requiredPolicy.expectedCheckIds.map((id) => ({
+      id,
+      status: "PASSED" as const,
+      required: true,
+    }));
+    expect(
+      deriveEvidenceOutcome({
+        state: "COMPLETED",
+        scope: "REQUIRED",
+        checks,
+        commit,
+        requiredCheckPolicy: requiredPolicy,
+      }),
     ).toEqual({ state: "COMPLETED", claim: "REQUIRED_PASS" });
-    // A future policy consumer must supply the repository-owned expected set
-    // to detect an unrepresented integration check; this contract cannot guess.
+    expect(
+      deriveEvidenceOutcome({
+        state: "COMPLETED",
+        scope: "REQUIRED",
+        checks,
+        commit: "b".repeat(40),
+        requiredCheckPolicy: requiredPolicy,
+      }),
+    ).toEqual({ state: "COMPLETED", claim: "INCONCLUSIVE" });
+  });
+
+  it("keeps FULL non-passing until a separate full-suite policy exists", () => {
+    const checks = requiredPolicy.expectedCheckIds.map((id) => ({
+      id,
+      status: "PASSED" as const,
+      required: true,
+    }));
+    expect(
+      deriveEvidenceOutcome({
+        state: "COMPLETED",
+        scope: "FULL",
+        checks,
+        commit,
+        requiredCheckPolicy: requiredPolicy,
+      }),
+    ).toEqual({ state: "COMPLETED", claim: "INCONCLUSIVE" });
+    expect(
+      evidenceEnvelopeSchema.safeParse({
+        ...base,
+        scope: "FULL",
+        claim: "REQUIRED_PASS",
+        requiredCheckPolicy: requiredPolicy,
+        checks,
+      }).success,
+    ).toBe(false);
   });
 
   it("rejects a forged success that carries failure evidence", () => {
