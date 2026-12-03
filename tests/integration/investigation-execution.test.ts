@@ -33,8 +33,8 @@ async function setup() {
   );
   return { userId: user.id, projectId, inv };
 }
-async function seed(a: Awaited<ReturnType<typeof setup>>) {
-  const requestId = "req_" + "b".repeat(32),
+async function seed(a: Awaited<ReturnType<typeof setup>>, requestSuffix = "b") {
+  const requestId = "req_" + requestSuffix.repeat(32),
     at = new Date().toISOString();
   await env.DB.prepare(
     "INSERT INTO repository_check_requests(id,project_id,snapshot_json,runner_id,created_at) VALUES(?,?,'{}','local-fixture',?)",
@@ -45,7 +45,7 @@ async function seed(a: Awaited<ReturnType<typeof setup>>) {
     "INSERT INTO investigation_attempts(id,investigation_id,request_id,plan_json,status,created_at,updated_at) VALUES(?,?,?,?,'RUNNING',?,?)",
   )
     .bind(
-      "iat_" + "c".repeat(32),
+      "iat_" + requestSuffix.repeat(32),
       a.inv.id,
       requestId,
       JSON.stringify({ commit: "a".repeat(40), testPath: "test/actual.test.ts" }),
@@ -75,6 +75,108 @@ async function seed(a: Awaited<ReturnType<typeof setup>>) {
   };
   return report;
 }
+
+function gatedDatabase(db: D1Database, sqlFragment: string) {
+  let signalReached!: () => void;
+  let releaseGate!: () => void;
+  const reached = new Promise<void>((resolve) => (signalReached = resolve));
+  const gate = new Promise<void>((resolve) => (releaseGate = resolve));
+  const wrappedDb = new Proxy(db, {
+    get(target, property) {
+      if (property !== "prepare") {
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      }
+      return (sql: string) => {
+        const statement = target.prepare(sql);
+        if (!sql.includes(sqlFragment)) return statement;
+        let bound = statement;
+        const wrappedStatement: D1PreparedStatement = new Proxy(statement, {
+          get(_target, key) {
+            if (key === "bind")
+              return (...values: unknown[]) => {
+                bound = statement.bind(...values);
+                return wrappedStatement;
+              };
+            if (key === "first")
+              return async (...values: Parameters<D1PreparedStatement["first"]>) => {
+                const result = await bound.first(...values);
+                signalReached();
+                await gate;
+                return result;
+              };
+            const value = Reflect.get(bound, key, bound);
+            return typeof value === "function" ? value.bind(bound) : value;
+          },
+        });
+        return wrappedStatement;
+      };
+    },
+  });
+  return { db: wrappedDb, reached, release: releaseGate };
+}
+
+function gatedBatches(db: D1Database, parties: number) {
+  let arrivals = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const wrappedDb = new Proxy(db, {
+    get(target, property) {
+      if (property === "batch")
+        return async (statements: D1PreparedStatement[]) => {
+          arrivals++;
+          if (arrivals >= parties) release();
+          await gate;
+          return target.batch(statements);
+        };
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return wrappedDb;
+}
+
+function gatedInvestigationClaim(db: D1Database, parties: number) {
+  let arrivals = 0;
+  let signalReached!: () => void;
+  let releaseGate!: () => void;
+  const reached = new Promise<void>((resolve) => (signalReached = resolve));
+  const gate = new Promise<void>((resolve) => (releaseGate = resolve));
+  const wrappedDb = new Proxy(db, {
+    get(target, property) {
+      if (property !== "prepare") {
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      }
+      return (sql: string) => {
+        const statement = target.prepare(sql);
+        if (!sql.includes("UPDATE investigations SET status='EXECUTING'")) return statement;
+        let bound = statement;
+        const wrappedStatement: D1PreparedStatement = new Proxy(statement, {
+          get(_target, key) {
+            if (key === "bind")
+              return (...values: unknown[]) => {
+                bound = statement.bind(...values);
+                return wrappedStatement;
+              };
+            if (key === "first")
+              return async (...values: Parameters<D1PreparedStatement["first"]>) => {
+                arrivals++;
+                if (arrivals >= parties) signalReached();
+                await gate;
+                return bound.first(...values);
+              };
+            const value = Reflect.get(bound, key, bound);
+            return typeof value === "function" ? value.bind(bound) : value;
+          },
+        });
+        return wrappedStatement;
+      };
+    },
+  });
+  return { db: wrappedDb, reached, release: releaseGate };
+}
+
 describe("investigation execution lifecycle", () => {
   it("preserves source evidence when executor setup is unavailable and deduplicates initial execution", async () => {
     const a = await setup();
@@ -87,6 +189,23 @@ describe("investigation execution lifecycle", () => {
       initial: true,
     });
     expect(again.attempts).toHaveLength(1);
+  });
+  it("allows only one concurrent start request to claim and create the active attempt", async () => {
+    const a = await setup();
+    const barrier = gatedInvestigationClaim(env.DB, 2);
+    const start = () =>
+      startInvestigationExecution({ ...env, DB: barrier.db }, a.userId, a.projectId, a.inv.id, {
+        initial: true,
+      });
+    const first = start();
+    const second = start();
+    await barrier.reached;
+    barrier.release();
+    await Promise.all([first, second]);
+    const inv = await getInvestigation(env.DB, a.userId, a.projectId, a.inv.id);
+    expect(inv.attempts).toHaveLength(1);
+    expect(inv.attempts[0]?.status).toBe("BLOCKED");
+    expect(inv.status).toBe("BLOCKED");
   });
   it("attaches real report-shaped evidence while rejecting another runner, revision or changed result", async () => {
     const a = await setup(),
@@ -112,6 +231,179 @@ describe("investigation execution lifecycle", () => {
         message: "Replaced history",
       }),
     ).rejects.toThrow("overwritten");
+  });
+  it("keeps distinct investigations of the same work independently authoritative under concurrent reports", async () => {
+    const first = await setup();
+    const second = {
+      ...first,
+      inv: await createInvestigation(
+        env.DB,
+        first.userId,
+        first.projectId,
+        investigationRequestSchema.parse({ question: "Independently verify the same test work" }),
+      ),
+    };
+    const firstReport = await seed(first, "b");
+    const secondReport = {
+      ...(await seed(second, "d")),
+      status: "SUCCEEDED" as const,
+      counts: { passed: 3, failed: 0, skipped: 0 },
+      failures: [],
+      message: "Independent run passed",
+      exitCode: 0,
+    };
+    expect(second.inv.id).not.toBe(first.inv.id);
+    const db = gatedBatches(env.DB, 2);
+    const outcomes = await Promise.allSettled([
+      recordInvestigationReport(db, first.projectId, first.inv.id, firstReport),
+      recordInvestigationReport(db, second.projectId, second.inv.id, secondReport),
+    ]);
+    expect(outcomes.every((outcome) => outcome.status === "fulfilled")).toBe(true);
+    const firstAfter = await getInvestigation(env.DB, first.userId, first.projectId, first.inv.id);
+    const secondAfter = await getInvestigation(
+      env.DB,
+      second.userId,
+      second.projectId,
+      second.inv.id,
+    );
+    expect(firstAfter.status).toBe("EVIDENCE_READY");
+    expect(firstAfter.finding.summary).toContain(firstReport.message);
+    expect(secondAfter.status).toBe("EVIDENCE_READY");
+    expect(secondAfter.finding.summary).toContain(secondReport.message);
+    expect(firstAfter.id).not.toBe(secondAfter.id);
+  });
+  it("accepts concurrent identical reports once without contradictory evidence", async () => {
+    const a = await setup();
+    const report = await seed(a);
+    const db = gatedBatches(env.DB, 2);
+    const results = await Promise.allSettled([
+      recordInvestigationReport(db, a.projectId, a.inv.id, report),
+      recordInvestigationReport(db, a.projectId, a.inv.id, report),
+    ]);
+    expect(results.every((result) => result.status === "fulfilled")).toBe(true);
+    const attempt = await env.DB.prepare(
+      "SELECT report_json FROM investigation_attempts WHERE request_id=?",
+    )
+      .bind(report.requestId)
+      .first<{ report_json: string | null }>();
+    expect(JSON.parse(attempt!.report_json!)).toEqual(report);
+    expect(
+      await env.DB.prepare(
+        "SELECT COUNT(*) AS count FROM investigation_evidence WHERE investigation_id=? AND kind='diagnostic'",
+      )
+        .bind(a.inv.id)
+        .first(),
+    ).toEqual({ count: 1 });
+    expect((await getInvestigation(env.DB, a.userId, a.projectId, a.inv.id)).status).toBe(
+      "EVIDENCE_READY",
+    );
+  });
+  it("retains only one of two conflicting concurrent reports and rejects the loser", async () => {
+    const a = await setup();
+    const failed = await seed(a);
+    const passed = {
+      ...failed,
+      status: "SUCCEEDED" as const,
+      counts: { passed: 3, failed: 0, skipped: 0 },
+      failures: [],
+      message: "Competing successful result",
+      exitCode: 0,
+    };
+    const candidates = [failed, passed];
+    const db = gatedBatches(env.DB, 2);
+    const outcomes = await Promise.allSettled(
+      candidates.map((candidate) =>
+        recordInvestigationReport(db, a.projectId, a.inv.id, candidate),
+      ),
+    );
+    const winnerIndex = outcomes.findIndex((outcome) => outcome.status === "fulfilled");
+    const loserIndex = winnerIndex === 0 ? 1 : 0;
+    expect(winnerIndex).toBeGreaterThanOrEqual(0);
+    expect(outcomes[loserIndex]).toMatchObject({
+      status: "rejected",
+      reason: { code: "INVESTIGATION_REPORT_CHANGED" },
+    });
+    const stored = await env.DB.prepare(
+      "SELECT report_json FROM investigation_attempts WHERE request_id=?",
+    )
+      .bind(failed.requestId)
+      .first<{ report_json: string | null }>();
+    expect(JSON.parse(stored!.report_json!)).toEqual(candidates[winnerIndex]);
+    const inv = await getInvestigation(env.DB, a.userId, a.projectId, a.inv.id);
+    expect(inv.finding.summary).toContain(candidates[winnerIndex]!.message);
+    expect(inv.evidence.filter((item) => item.kind === "diagnostic")).toHaveLength(1);
+  });
+  it("retries the exact payload successfully after the first durable write loses its acknowledgement", async () => {
+    const a = await setup();
+    const report = await seed(a);
+    let loseAcknowledgement = true;
+    const uncertainDb = new Proxy(env.DB, {
+      get(target, property) {
+        if (property === "batch")
+          return async (statements: D1PreparedStatement[]) => {
+            const result = await target.batch(statements);
+            if (loseAcknowledgement) {
+              loseAcknowledgement = false;
+              throw new Error("simulated acknowledgement loss after durable commit");
+            }
+            return result;
+          };
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    await expect(
+      recordInvestigationReport(uncertainDb, a.projectId, a.inv.id, report),
+    ).rejects.toThrow("simulated acknowledgement loss");
+    await recordInvestigationReport(env.DB, a.projectId, a.inv.id, report);
+    const inv = await getInvestigation(env.DB, a.userId, a.projectId, a.inv.id);
+    expect(inv.status).toBe("EVIDENCE_READY");
+    expect(inv.evidence.filter((item) => item.kind === "diagnostic")).toHaveLength(1);
+  });
+  it("rejects an older report if a new attempt is inserted after preflight but before persistence", async () => {
+    const a = await setup();
+    const old = await seed(a);
+    const barrier = gatedDatabase(env.DB, "SELECT a.id,a.plan_json,a.report_json");
+    const submission = recordInvestigationReport(barrier.db, a.projectId, a.inv.id, old);
+    await barrier.reached;
+    const newerRequest = "req_" + "e".repeat(32);
+    const at = new Date(Date.now() + 1000).toISOString();
+    await env.DB.prepare(
+      "INSERT INTO repository_check_requests(id,project_id,snapshot_json,runner_id,created_at) VALUES(?,?,'{}','new-runner',?)",
+    )
+      .bind(newerRequest, a.projectId, at)
+      .run();
+    await env.DB.prepare(
+      "INSERT INTO investigation_attempts(id,investigation_id,request_id,plan_json,status,created_at,updated_at) VALUES(?,?,?,?,'QUEUED',?,?)",
+    )
+      .bind("iat_" + "f".repeat(32), a.inv.id, newerRequest, "{}", at, at)
+      .run();
+    await env.DB.prepare("UPDATE investigations SET status='EXECUTING' WHERE id=?")
+      .bind(a.inv.id)
+      .run();
+    barrier.release();
+    await expect(submission).rejects.toMatchObject({ code: "INVESTIGATION_REPORT_CHANGED" });
+    expect(
+      await env.DB.prepare("SELECT report_json FROM investigation_attempts WHERE request_id=?")
+        .bind(old.requestId)
+        .first(),
+    ).toEqual({ report_json: null });
+    expect((await getInvestigation(env.DB, a.userId, a.projectId, a.inv.id)).status).toBe(
+      "EXECUTING",
+    );
+  });
+  it("does not retain a report when cancellation wins after preflight", async () => {
+    const a = await setup();
+    const report = await seed(a);
+    const barrier = gatedDatabase(env.DB, "SELECT a.id,a.plan_json,a.report_json");
+    const submission = recordInvestigationReport(barrier.db, a.projectId, a.inv.id, report);
+    await barrier.reached;
+    await cancelInvestigation(env.DB, a.userId, a.projectId, a.inv.id);
+    barrier.release();
+    await expect(submission).rejects.toMatchObject({ code: "INVESTIGATION_REPORT_CHANGED" });
+    const inv = await getInvestigation(env.DB, a.userId, a.projectId, a.inv.id);
+    expect(inv.status).toBe("CANCELLED");
+    expect(inv.evidence.filter((item) => item.kind === "diagnostic")).toHaveLength(0);
   });
   it.each(["policyFingerprint", "testPath", "runnerSettingsFingerprint"] as const)(
     "rejects a report after the stored %s identity changes",
@@ -201,6 +493,14 @@ describe("investigation execution lifecycle", () => {
     const a = await setup(),
       report = await seed(a);
     await cancelInvestigation(env.DB, a.userId, a.projectId, a.inv.id);
+    const repeatedCancellation = await cancelInvestigation(env.DB, a.userId, a.projectId, a.inv.id);
+    expect(repeatedCancellation.status).toBe("CANCELLED");
+    expect(repeatedCancellation.attempts).toMatchObject([
+      { requestId: report.requestId, status: "CANCELLED" },
+    ]);
+    await expect(
+      startInvestigationExecution(env, a.userId, a.projectId, a.inv.id),
+    ).rejects.toMatchObject({ code: "INVESTIGATION_CANCELLED" });
     await expect(recordInvestigationReport(env.DB, a.projectId, a.inv.id, report)).rejects.toThrow(
       "cancelled",
     );
@@ -251,27 +551,22 @@ describe("investigation execution lifecycle", () => {
     await env.DB.prepare("UPDATE investigations SET status='EXECUTING' WHERE id=?")
       .bind(a.inv.id)
       .run();
-    await expect(
-      recordInvestigationReport(env.DB, a.projectId, a.inv.id, {
-        ...stale,
-        status: "SUCCEEDED",
-        counts: { passed: 3, failed: 0, skipped: 0 },
-        failures: [],
-        message: "3 passed",
-        exitCode: 0,
-      }),
-    ).rejects.toThrow(/newer attempt|conflicted/);
-    expect((await getInvestigation(env.DB, a.userId, a.projectId, a.inv.id)).status).toBe(
-      "EXECUTING",
-    );
     await recordInvestigationReport(env.DB, a.projectId, a.inv.id, {
       ...stale,
       requestId,
       runId: "local-retry",
+      status: "SUCCEEDED",
+      counts: { passed: 3, failed: 0, skipped: 0 },
+      failures: [],
+      message: "Newer attempt passed",
+      exitCode: 0,
     });
+    await expect(recordInvestigationReport(env.DB, a.projectId, a.inv.id, stale)).rejects.toThrow(
+      /newer attempt|conflicted/,
+    );
     const inv = await getInvestigation(env.DB, a.userId, a.projectId, a.inv.id);
     expect(inv.status).toBe("EVIDENCE_READY");
-    expect(inv.finding.summary).toContain("preserves context");
+    expect(inv.finding.summary).toContain("Newer attempt passed");
     const stored = await env.DB.prepare(
       "SELECT request_id,report_json FROM investigation_attempts WHERE investigation_id=? ORDER BY rowid",
     )
