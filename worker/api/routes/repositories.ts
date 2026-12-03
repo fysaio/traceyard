@@ -26,6 +26,7 @@ import {
 import { getRequestContext, readJsonBody, type AppEnv } from "../middleware";
 import { nowIso } from "../../lib/time";
 import { sha256Hex, randomId } from "../../lib/crypto";
+import { canonicalJson } from "../../../shared/contracts/evidence";
 import type { RepositoryRecord, RepositoryJob } from "../../../shared/repository/contracts";
 interface GitHubRepo {
   id: number;
@@ -160,7 +161,7 @@ export function createRepositoryRoutes(fetcher: typeof fetch = fetch) {
         });
         if (!old || old.status === "RUNNING")
           await c.env.DB.prepare(
-            "INSERT INTO repository_jobs(id,project_id,commit_sha,source,phase,status,events_json,github_url,updated_at) VALUES(?,?,?,'github',?,?,?,?,?) ON CONFLICT(project_id,id) DO UPDATE SET status=excluded.status,events_json=excluded.events_json,updated_at=excluded.updated_at",
+            "INSERT INTO repository_jobs(id,project_id,commit_sha,source,phase,status,events_json,github_url,updated_at) VALUES(?,?,?,'github',?,?,?,?,?) ON CONFLICT(project_id,id) DO UPDATE SET phase=excluded.phase,status=excluded.status,events_json=excluded.events_json,updated_at=excluded.updated_at WHERE repository_jobs.status='RUNNING' AND repository_jobs.events_json=?",
           )
             .bind(
               id,
@@ -171,6 +172,7 @@ export function createRepositoryRoutes(fetcher: typeof fetch = fetch) {
               JSON.stringify(events.slice(-30)),
               "https://github.com/" + r.full_name + "/actions/runs/" + w.id,
               nowIso(),
+              old?.events_json ?? null,
             )
             .run();
         await c.env.DB.prepare(
@@ -503,7 +505,6 @@ export function createRepositoryRoutes(fetcher: typeof fetch = fetch) {
       .first<RepositoryJob>();
     if (old && old.source !== who.source)
       throw conflict("RUN_SOURCE_MISMATCH", "This check belongs to another runner source.");
-    if (old && old.status !== "RUNNING") return c.json(data(c, { received: true }));
     if (
       b.testResults?.length &&
       (b.phase !== "test" || !["SUCCEEDED", "FAILED"].includes(b.status))
@@ -530,7 +531,7 @@ export function createRepositoryRoutes(fetcher: typeof fetch = fetch) {
         "TEST_VERDICT_MISMATCH",
         "A successful phase cannot contain a failed request test.",
       );
-    const safeResults = [];
+    const safeResults: NonNullable<typeof b.testResults> = [];
     const requestSnapshot = b.testResults?.length
       ? await c.env.DB.prepare(
           "SELECT snapshot_json FROM repository_check_requests WHERE project_id=? AND runner_id=? LIMIT 1",
@@ -564,12 +565,47 @@ export function createRepositoryRoutes(fetcher: typeof fetch = fetch) {
         delete clean.responsePreview;
       safeResults.push(clean);
     }
+    async function resultsMatchStored() {
+      for (const result of safeResults) {
+        const stored = await c.env.DB.prepare(
+          "SELECT result_json FROM repository_test_results WHERE project_id=? AND check_id=? AND case_id=?",
+        )
+          .bind(who.projectId, b.id, result.caseId)
+          .first<{ result_json: string }>();
+        if (
+          !stored ||
+          canonicalJson(JSON.parse(stored.result_json)) !== canonicalJson(redact(result))
+        )
+          return false;
+      }
+      return true;
+    }
+    for (const result of safeResults) {
+      const stored = await c.env.DB.prepare(
+        "SELECT result_json FROM repository_test_results WHERE project_id=? AND check_id=? AND case_id=?",
+      )
+        .bind(who.projectId, b.id, result.caseId)
+        .first<{ result_json: string }>();
+      if (stored && canonicalJson(JSON.parse(stored.result_json)) !== canonicalJson(redact(result)))
+        throw conflict("RUN_REPORT_CHANGED", "A check result cannot be overwritten.");
+    }
     const events = (old ? JSON.parse(old.events_json) : []) as {
       phase: string;
       status: string;
       message: string;
       at: string;
     }[];
+    const message = String(redact(b.message));
+    const alreadyReported = events.some(
+      (event) => event.phase === b.phase && event.status === b.status && event.message === message,
+    );
+    if (alreadyReported && (old?.status !== "RUNNING" || (await resultsMatchStored())))
+      return c.json(data(c, { received: true }));
+    if (old && old.status !== "RUNNING")
+      throw conflict(
+        "RUN_REPORT_CLOSED",
+        "This check is already terminal and did not accept this report.",
+      );
     const order = ["checkout", "discovery", "install", "build", "test", "complete"];
     if (old && order.indexOf(b.phase) < order.indexOf(old.phase))
       throw conflict("RUN_PHASE_ORDER", "Runner phases cannot move backwards.");
@@ -586,43 +622,66 @@ export function createRepositoryRoutes(fetcher: typeof fetch = fetch) {
     events.push({
       phase: b.phase,
       status: b.status,
-      message: String(redact(b.message)),
+      message,
       at: nowIso(),
     });
+    const eventsJson = JSON.stringify(events.slice(-30));
+    const jobStatus = b.phase === "complete" ? b.status : "RUNNING";
     const url =
       who.source === "github"
         ? "https://github.com/" + repo.full_name + "/actions/runs/" + who.runId!.split("-")[0]
         : null;
-    const accepted = await c.env.DB.prepare(
-      "INSERT INTO repository_jobs(id,project_id,commit_sha,source,phase,status,events_json,github_url,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,id) DO UPDATE SET phase=excluded.phase,status=excluded.status,events_json=excluded.events_json,updated_at=excluded.updated_at WHERE repository_jobs.status='RUNNING' RETURNING id",
-    )
-      .bind(
+    const statements = [
+      c.env.DB.prepare(
+        "INSERT INTO repository_jobs(id,project_id,commit_sha,source,phase,status,events_json,github_url,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,id) DO UPDATE SET phase=excluded.phase,status=excluded.status,events_json=excluded.events_json,updated_at=excluded.updated_at WHERE repository_jobs.status='RUNNING' AND repository_jobs.events_json=? RETURNING id",
+      ).bind(
         b.id,
         who.projectId,
         b.sha,
         who.source,
         b.phase,
-        b.phase === "complete" ? b.status : "RUNNING",
-        JSON.stringify(events.slice(-30)),
+        jobStatus,
+        eventsJson,
         url,
         nowIso(),
+        old?.events_json ?? null,
+      ),
+    ];
+    for (const result of safeResults)
+      statements.push(
+        c.env.DB.prepare(
+          "INSERT INTO repository_test_results(project_id,check_id,case_id,trace_id,result_json,created_at) SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM repository_jobs WHERE project_id=? AND id=? AND status=? AND phase=? AND events_json=?) ON CONFLICT DO NOTHING",
+        ).bind(
+          who.projectId,
+          b.id,
+          result.caseId,
+          result.traceId,
+          JSON.stringify(redact(result)),
+          nowIso(),
+          who.projectId,
+          b.id,
+          jobStatus,
+          b.phase,
+          eventsJson,
+        ),
+      );
+    const written = await c.env.DB.batch(statements);
+    if (!written[0]?.meta.changes) {
+      const current = await c.env.DB.prepare(
+        "SELECT status,events_json FROM repository_jobs WHERE project_id=? AND id=?",
       )
-      .first();
-    if (!accepted) return c.json(data(c, { received: true }));
-    if (safeResults.length) {
-      for (const result of safeResults)
-        await c.env.DB.prepare(
-          "INSERT INTO repository_test_results(project_id,check_id,case_id,trace_id,result_json,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING",
-        )
-          .bind(
-            who.projectId,
-            b.id,
-            result.caseId,
-            result.traceId,
-            JSON.stringify(redact(result)),
-            nowIso(),
-          )
-          .run();
+        .bind(who.projectId, b.id)
+        .first<{ status: string; events_json: string }>();
+      const currentEvents = current ? (JSON.parse(current.events_json) as typeof events) : [];
+      const matchingEvent = currentEvents.some(
+        (event) =>
+          event.phase === b.phase && event.status === b.status && event.message === message,
+      );
+      if (matchingEvent && (await resultsMatchStored())) return c.json(data(c, { received: true }));
+      throw conflict(
+        "RUN_REPORT_CHANGED",
+        "A concurrent or terminal check update rejected this report.",
+      );
     }
     if (b.operations) {
       const prior = repo.scan_json ? JSON.parse(repo.scan_json) : { operations: [] };
