@@ -10,6 +10,7 @@ import {
   investigationRepositorySchema,
 } from "../../shared/contracts/investigations";
 import { repositoryPathSchema } from "../../shared/contracts/repository-index";
+import { requiredCheckPolicyReferenceSchema } from "../../shared/contracts/verification";
 import {
   getInvestigation,
   getInvestigationStatus,
@@ -338,7 +339,7 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
             if (!args.verificationId)
               throw badRequest("VERIFICATION_REQUIRED", "Provide the verification ID.");
             const verification = await getVerification(
-              c.env.DB,
+              c.env,
               principal.userId,
               principal.projectId,
               args.verificationId,
@@ -438,6 +439,8 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
         projectId: projectSelection,
         investigationId: z.string().min(1).max(100),
         commit: z.string().regex(/^[a-f0-9]{40}$/),
+        scope: z.enum(["FOCUSED", "REQUIRED", "FULL"]).default("FOCUSED"),
+        requiredCheckPolicy: requiredCheckPolicyReferenceSchema.optional(),
         requestKey: z
           .string()
           .regex(/^[A-Za-z0-9._-]{8,128}$/)
@@ -462,6 +465,8 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
             args.investigationId,
             args.commit,
             args.requestKey,
+            fetch,
+            { scope: args.scope, requiredCheckPolicy: args.requiredCheckPolicy },
           );
           return result(
             {

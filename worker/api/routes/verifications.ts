@@ -57,6 +57,7 @@ export function verificationRoutes(fetcher: typeof fetch = fetch) {
           b.commit,
           b.requestKey,
           fetcher,
+          { scope: b.scope, requiredCheckPolicy: b.requiredCheckPolicy },
         ),
         meta: { requestId: getRequestContext(c).requestId },
       },
@@ -66,7 +67,7 @@ export function verificationRoutes(fetcher: typeof fetch = fetch) {
   app.get("/projects/:projectId/verifications/:id", async (c) => {
     const { userId, projectId } = await ownedProject(c);
     return c.json({
-      data: await getVerification(c.env.DB, userId, projectId, c.req.param("id")),
+      data: await getVerification(c.env, userId, projectId, c.req.param("id"), fetcher),
       meta: { requestId: getRequestContext(c).requestId },
     });
   });
