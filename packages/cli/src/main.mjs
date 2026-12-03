@@ -35,6 +35,7 @@ import {
   verifyVerdict,
 } from "./verdicts.mjs";
 import { VERSION } from "./version.mjs";
+import { formatSetupResult, setupTraceyard } from "./setup.mjs";
 import { discoverRepository } from "../../core/src/capabilities.mjs";
 import {
   appendWorkflowExecution,
@@ -48,6 +49,7 @@ import {
 const HELP = `traceyard ${VERSION}: prove a failing test is fixed, on your machine.
 
 Usage:
+  traceyard setup [--agent <name|auto|all>]                    Add TraceYard guidance to personal agent instructions
   traceyard discover                                      Describe repository capabilities without executing code
   traceyard plan [--base <sha>]                            Persist a bounded change-aware plan for the current tree
   traceyard run [check-id] [--plan <workflow-id>]          Run one supported test from the current plan
@@ -73,6 +75,7 @@ Options:
   --plan <id>        Select a persisted workflow plan for run or inspect
   --surface-offset <n>  Page affected surfaces in workflow inspection
   --surface-limit <n>   Number of affected surfaces to return (maximum 20)
+  --agent <name>     Setup target: claude, codex, antigravity, cursor, all, or auto
   -h, --help         Show this help
   -v, --version      Show the version
 
@@ -98,6 +101,7 @@ const options = {
   fresh: { type: "boolean", default: false },
   timeout: { type: "string" },
   repo: { type: "string" },
+  agent: { type: "string" },
   help: { type: "boolean", short: "h", default: false },
   version: { type: "boolean", short: "v", default: false },
 };
@@ -294,6 +298,20 @@ export async function main(argv, io = defaultIo(), { env = process.env, fetcher 
     io.stdout(HELP);
     return command || values.help ? EXIT.OK : EXIT.USAGE;
   }
+  if (command === "setup") {
+    if (rest.length)
+      return emit(usageResult("traceyard setup takes no positional arguments.", "setup"), values.json, io);
+    const invalid = Object.entries(parsedValues).find(
+      ([key, value]) => !["json", "agent"].includes(key) && value !== false && value !== undefined,
+    )?.[0];
+    if (invalid)
+      return emit(usageResult(`--${invalid} doesn't apply to traceyard setup.`, "setup"), values.json, io);
+    const result = await setupTraceyard({ agent: values.agent ?? "auto", env });
+    io.stdout(values.json ? JSON.stringify(result) : formatSetupResult(result));
+    return result.exitCode;
+  }
+  if (values.agent !== undefined)
+    return emit(usageResult("--agent applies only to traceyard setup.", knownCommand(command)), values.json, io);
   if (command === "mcp") {
     if (rest.length) return emit(usageResult("traceyard mcp takes no arguments.", null), false, io);
     const { serveMcp } = await import("./mcp.mjs");
