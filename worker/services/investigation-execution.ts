@@ -15,7 +15,11 @@ import {
 } from "./investigation-service";
 import { getRecording } from "./recording-service";
 import type { InvestigationRequest } from "../../shared/contracts/investigations";
-import { canonicalJson } from "../../shared/contracts/evidence";
+import {
+  canonicalJson,
+  deriveEvidenceOutcome,
+  evidenceEnvelopeSchema,
+} from "../../shared/contracts/evidence";
 import { runnerConfigSchema } from "../../shared/repository/workspace";
 import { sha256Hex } from "../lib/crypto";
 
@@ -316,7 +320,7 @@ export async function recordInvestigationReport(
 ) {
   const row = await db
     .prepare(
-      "SELECT a.id,a.plan_json,a.report_json,a.status,r.runner_id,r.snapshot_json,i.status AS investigation_status,EXISTS(SELECT 1 FROM investigation_attempts n WHERE n.investigation_id=a.investigation_id AND n.rowid>a.rowid) AS superseded FROM investigation_attempts a JOIN investigations i ON i.id=a.investigation_id JOIN repository_check_requests r ON r.id=a.request_id AND r.project_id=i.project_id WHERE a.investigation_id=? AND a.request_id=? AND i.project_id=?",
+      "SELECT a.id,a.plan_json,a.report_json,a.status,a.created_at,r.runner_id,r.snapshot_json,i.status AS investigation_status,EXISTS(SELECT 1 FROM investigation_attempts n WHERE n.investigation_id=a.investigation_id AND n.rowid>a.rowid) AS superseded FROM investigation_attempts a JOIN investigations i ON i.id=a.investigation_id JOIN repository_check_requests r ON r.id=a.request_id AND r.project_id=i.project_id WHERE a.investigation_id=? AND a.request_id=? AND i.project_id=?",
     )
     .bind(id, report.requestId, projectId)
     .first<{
@@ -324,6 +328,7 @@ export async function recordInvestigationReport(
       plan_json: string;
       report_json: string | null;
       status: string;
+      created_at: string;
       runner_id: string | null;
       snapshot_json: string;
       investigation_status: string;
@@ -415,7 +420,8 @@ export async function recordInvestigationReport(
       "INVESTIGATION_ENVIRONMENT_UNKNOWN",
       "The runner did not report its test configuration, so this result cannot be retained as verified evidence.",
     );
-  const json = JSON.stringify(redact(report));
+  const evidence = await buildEvidenceEnvelope(projectId, row.id, row.created_at, plan, report);
+  const json = JSON.stringify(redact({ ...report, evidence }));
   if (row.report_json) {
     if (row.report_json !== json)
       throw conflict("INVESTIGATION_REPORT_CHANGED", "A completed attempt cannot be overwritten.");
@@ -505,6 +511,97 @@ export async function recordInvestigationReport(
       "The result conflicted with a completed or cancelled attempt.",
     );
 }
+
+async function buildEvidenceEnvelope(
+  projectId: string,
+  attemptId: string,
+  attemptCreatedAt: string,
+  plan: InvestigationPlan,
+  report: InvestigationReport,
+) {
+  const checks = (
+    report.checks?.length
+      ? report.checks.map((check) => ({
+          id: check.testPath,
+          status:
+            check.status === "SUCCEEDED"
+              ? ("PASSED" as const)
+              : check.status === "FAILED"
+                ? ("FAILED" as const)
+                : ("BLOCKED" as const),
+          required: false,
+        }))
+      : [
+          {
+            id: report.command.testPath ?? "selected-test",
+            status:
+              report.status === "SUCCEEDED"
+                ? ("PASSED" as const)
+                : report.status === "FAILED"
+                  ? ("FAILED" as const)
+                  : ("BLOCKED" as const),
+            required: false,
+          },
+        ]
+  ) satisfies Array<{
+    id: string;
+    status: "PASSED" | "FAILED" | "BLOCKED";
+    required: boolean;
+  }>;
+  const state = report.status === "SUCCEEDED" ? "COMPLETED" : report.status;
+  const outcome = deriveEvidenceOutcome({ state, scope: "FOCUSED", checks });
+  const inputFingerprint = plan.inputFingerprint ?? (await investigationInputFingerprint(plan));
+  const policyFingerprint = plan.policyFingerprint ?? (await investigationPolicyFingerprint());
+  const environmentFingerprint =
+    report.runnerConfig ??
+    plan.runnerSettingsFingerprint ??
+    (await sha256Hex(canonicalJson({ nodeVersion: report.nodeVersion })));
+  const worktreeFingerprint = report.commit
+    ? null
+    : await sha256Hex(canonicalJson({ projectId, attemptId, command: report.command }));
+  const attemptTime = new Date(attemptCreatedAt).getTime();
+  const startedAt = new Date(attemptTime - report.durationMs).toISOString();
+  const completedAt = report.status === "BLOCKED" ? null : new Date(attemptTime).toISOString();
+  const limitations = [
+    "These results cover the selected test execution, not the entire application.",
+    ...(report.coverage?.omittedTests
+      ? [`${report.coverage.omittedTests} related test file(s) were not executed.`]
+      : []),
+    ...(report.truncated ? ["Failure evidence was truncated; not all details are retained."] : []),
+    ...(report.commit
+      ? []
+      : ["No exact commit was supplied; this result is not attested to a repository revision."]),
+  ];
+  return evidenceEnvelopeSchema.parse({
+    schemaVersion: 1,
+    evidenceId: `ev_${attemptId}`,
+    runId: report.runId,
+    requestId: report.requestId,
+    repositoryId: `project:${projectId}`,
+    source: report.commit ? "HOSTED_UNATTESTED" : "LOCAL_PROVISIONAL",
+    scope: "FOCUSED",
+    state: outcome.state,
+    claim: outcome.claim,
+    revision: {
+      commit: report.commit,
+      worktreeFingerprint,
+      inputFingerprint,
+      policyFingerprint,
+      environmentFingerprint,
+    },
+    checks,
+    limitations,
+    next:
+      report.status === "FAILED"
+        ? "Inspect the failure evidence, repair the relevant code, then verify the candidate."
+        : report.status === "BLOCKED"
+          ? "Resolve the reported prerequisite or select an indexed test."
+          : "Inspect verification coverage before drawing broader conclusions.",
+    startedAt,
+    completedAt,
+  });
+}
+
 export async function cancelInvestigation(
   db: D1Database,
   userId: string,

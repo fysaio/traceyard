@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { repositoryPathSchema } from "./repository-index";
 import { recordingManifestSchema } from "./recordings";
+import { evidenceEnvelopeSchema } from "./evidence";
 export const pytestCaseSchema = z
   .string()
   .max(240)
@@ -128,6 +129,7 @@ export const investigationReportSchema = z
       })
       .strict()
       .optional(),
+    evidence: evidenceEnvelopeSchema.optional(),
   })
   .strict()
   .superRefine((r, c) => {

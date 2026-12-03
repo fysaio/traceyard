@@ -225,6 +225,14 @@ describe("investigation execution lifecycle", () => {
     expect(inv.status).toBe("EVIDENCE_READY");
     expect(inv.finding.summary).toContain("preserves context");
     expect(inv.evidence.filter((e) => e.kind === "diagnostic")).toHaveLength(1);
+    expect(inv.execution?.evidence).toMatchObject({
+      schemaVersion: 1,
+      source: "HOSTED_UNATTESTED",
+      scope: "FOCUSED",
+      state: "FAILED",
+      claim: "FAILED",
+      revision: { commit: report.commit },
+    });
     await expect(
       recordInvestigationReport(env.DB, a.projectId, a.inv.id, {
         ...report,
