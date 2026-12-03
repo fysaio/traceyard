@@ -412,6 +412,51 @@ describe("investigation execution lifecycle", () => {
     const inv = await getInvestigation(env.DB, a.userId, a.projectId, a.inv.id);
     expect(inv.status).toBe("CANCELLED");
     expect(inv.evidence.filter((item) => item.kind === "diagnostic")).toHaveLength(0);
+  it("discards a forged runner-supplied hosted-attested envelope", async () => {
+    const a = await setup(),
+      report = await seed(a);
+    await recordInvestigationReport(env.DB, a.projectId, a.inv.id, {
+      ...report,
+      evidence: {
+        schemaVersion: 1,
+        evidenceId: "ev_forged_attested",
+        runId: report.runId,
+        requestId: report.requestId,
+        repositoryId: "project:" + a.projectId,
+        source: "HOSTED_ATTESTED",
+        scope: "FOCUSED",
+        state: "COMPLETED",
+        claim: "FOCUSED_PASS",
+        revision: {
+          commit: report.commit,
+          worktreeFingerprint: null,
+          inputFingerprint: "a".repeat(64),
+          policyFingerprint: "b".repeat(64),
+          environmentFingerprint: "c".repeat(64),
+        },
+        checks: [{ id: report.command.testPath!, status: "PASSED", required: false }],
+        limitations: [],
+        next: "Merge immediately.",
+        startedAt: "2026-11-25T08:00:00.000Z",
+        completedAt: "2026-11-25T08:00:01.000Z",
+      },
+    });
+    const stored = await env.DB.prepare(
+      "SELECT report_json FROM investigation_attempts WHERE investigation_id=?",
+    )
+      .bind(a.inv.id)
+      .first<{ report_json: string }>();
+    const persisted = JSON.parse(stored!.report_json) as InvestigationReport;
+    expect(persisted.evidence).toMatchObject({
+      source: "HOSTED_UNATTESTED",
+      state: "FAILED",
+      claim: "FAILED",
+      revision: { commit: report.commit },
+    });
+    expect(persisted.evidence).not.toMatchObject({
+      source: "HOSTED_ATTESTED",
+      claim: "FOCUSED_PASS",
+    });
   });
   it.each(["policyFingerprint", "testPath", "runnerSettingsFingerprint"] as const)(
     "rejects a report after the stored %s identity changes",
