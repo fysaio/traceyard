@@ -194,6 +194,8 @@ describe("traceyard setup", () => {
       ["repro", "packages/app/app.test.js", "--at", broken, "--repo", repository],
       process.env,
     );
+    if (reproduced.code !== 0 || reproduced.result.verdict !== "REPRODUCED")
+      throw new Error(`Unexpected repro result: ${JSON.stringify(reproduced.result, null, 2)}`);
     expect(reproduced.result).toMatchObject({
       command: "repro",
       verdict: "REPRODUCED",

@@ -25,6 +25,8 @@ jobs:
           node-version: "22"
           cache: npm
       - run: npm ci
+      - name: Install pnpm for the monorepo fixture
+        run: npm install --global pnpm@9.1.0
       - name: Reproduce local operator environment
         run: node scripts/seed-ci-operator-env.mjs
       - name: Unit and Worker integration tests
@@ -211,6 +213,8 @@ jobs:
           node-version: "22.19.0"
           cache: npm
       - run: npm ci
+      - name: Install pnpm for the monorepo fixture
+        run: npm install --global pnpm@9.1.0
       - name: Reproduce local operator environment
         run: node scripts/seed-ci-operator-env.mjs
       - name: Unit and Worker integration tests on Windows
