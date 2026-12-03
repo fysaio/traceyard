@@ -19,6 +19,24 @@ Coding agents get the same commands as MCP tools with `traceyard mcp`. See [Codi
 
 Released use is `npx traceyard@0.1.1` (or `npx traceyard` when you intentionally want the current latest). From a checkout, after `npm ci` and with Node.js 22.12.0 or newer, use `node packages/cli/bin/traceyard.mjs` for development.
 
+## One-prompt setup
+
+Give your coding agent this prompt:
+
+```text
+Get TraceYard working in this repository. Run `npx -y traceyard setup`, follow what it prints, then tell me what you can run here.
+```
+
+`traceyard setup` adds a short automatic-use rule to personal global instructions. It is idempotent, preserves other instruction text and settings, and does not modify repository files or MCP server configuration. It can run outside a Git repository and does not require a TraceYard account.
+
+File-backed targets are Claude Code (`~/.claude/CLAUDE.md`, or `CLAUDE_CONFIG_DIR`), Codex (`$CODEX_HOME/AGENTS.override.md` when non-empty, otherwise `$CODEX_HOME/AGENTS.md`; default `~/.codex`), and Antigravity (`~/.gemini/AGENTS.md`). These paths follow the [Claude Code](https://code.claude.com/docs/en/claude-directory), [Codex](https://learn.chatgpt.com/docs/agent-configuration/agents-md), and [Antigravity](https://antigravity.google/docs/rules/) documentation. `--agent auto` selects a target only when exactly one of these documented file-backed directories exists; otherwise specify `--agent claude`, `codex`, or `antigravity`, or use `--agent all`.
+
+Cursor User Rules are configured in Cursor's app under Customize → Rules. The [Cursor documentation](https://cursor.com/docs/rules) does not describe a supported local file or CLI writer. Select `--agent cursor` to print the exact rule and UI path; setup returns `MANUAL_REQUIRED` and does not guess a settings-file format or edit project rules. Cursor therefore has a manual setup step.
+
+### `traceyard setup [--agent <name|auto|all>]`
+
+Adds or updates the managed instruction block for a selected agent. Supported names are `claude`, `codex`, `antigravity`, and `cursor`; `all` configures the three file-backed targets and prints the Cursor manual step. Use `--json` for a structured result. Start a new agent session to load changed global instructions.
+
 ### `traceyard discover`
 
 `discover` returns a versioned, machine-readable capability profile. It reports the repository root, detected package manager, package/workspace boundaries, scripts, candidate test entry points, supported local adapters, policy-file presence, CI workflow hints, prerequisites, and limitations. The same profile is available through the local MCP `discover` tool.
