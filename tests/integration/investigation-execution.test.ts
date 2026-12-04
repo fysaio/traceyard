@@ -615,6 +615,57 @@ describe("investigation execution lifecycle", () => {
         .first(),
     ).toEqual({ report_json: null });
   });
+  it("uses the server environment fingerprint for a blocked report", async () => {
+    const a = await setup();
+    const launched = await startInvestigationExecution(env, a.userId, a.projectId, a.inv.id, {
+      testPath: "test/actual.test.ts",
+    });
+    const attempt = launched.attempts[0]!;
+    await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE repository_check_requests SET runner_id='local-fixture' WHERE id=?",
+      ).bind(attempt.requestId),
+      env.DB.prepare("UPDATE investigation_attempts SET status='QUEUED' WHERE request_id=?").bind(
+        attempt.requestId,
+      ),
+      env.DB.prepare("UPDATE investigations SET status='EXECUTING' WHERE id=?").bind(a.inv.id),
+    ]);
+    const plan = JSON.parse(
+      (await env.DB.prepare("SELECT plan_json FROM investigation_attempts WHERE request_id=?")
+        .bind(attempt.requestId)
+        .first<{ plan_json: string }>())!.plan_json,
+    ) as { runnerSettingsFingerprint: string };
+    const report: InvestigationReport = {
+      requestId: attempt.requestId,
+      runId: "local-fixture",
+      commit: null,
+      status: "BLOCKED",
+      command: { directory: ".", script: "test", testPath: "test/actual.test.ts" },
+      counts: { passed: 0, failed: 0, skipped: 0 },
+      failures: [],
+      message: "Runner prerequisites unavailable",
+      runnerConfig: "0".repeat(64),
+      durationMs: 0,
+      exitCode: null,
+      truncated: false,
+      nodeVersion: "v22",
+    };
+    expect(report.runnerConfig).not.toBe(plan.runnerSettingsFingerprint);
+    await recordInvestigationReport(env.DB, a.projectId, a.inv.id, report);
+    const stored = await env.DB.prepare(
+      "SELECT report_json FROM investigation_attempts WHERE request_id=?",
+    )
+      .bind(attempt.requestId)
+      .first<{ report_json: string }>();
+    expect(JSON.parse(stored!.report_json).evidence).toMatchObject({
+      state: "BLOCKED",
+      revision: { environmentFingerprint: plan.runnerSettingsFingerprint },
+      completedAt: null,
+    });
+    expect(JSON.parse(stored!.report_json).evidence.revision.environmentFingerprint).not.toBe(
+      report.runnerConfig,
+    );
+  });
   it("keeps cancellation terminal when a late executor result arrives", async () => {
     const a = await setup(),
       report = await seed(a);

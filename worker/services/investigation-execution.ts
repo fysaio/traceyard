@@ -578,8 +578,8 @@ async function buildEvidenceEnvelope(
   const inputFingerprint = plan.inputFingerprint ?? (await investigationInputFingerprint(plan));
   const policyFingerprint = plan.policyFingerprint ?? (await investigationPolicyFingerprint());
   const environmentFingerprint =
-    report.runnerConfig ??
     plan.runnerSettingsFingerprint ??
+    report.runnerConfig ??
     (await sha256Hex(canonicalJson({ nodeVersion: report.nodeVersion })));
   const worktreeFingerprint = report.commit
     ? null
@@ -591,6 +591,11 @@ async function buildEvidenceEnvelope(
       ? [`${report.coverage.omittedTests} related test file(s) were not executed.`]
       : []),
     ...(report.truncated ? ["Failure evidence was truncated; not all details are retained."] : []),
+    ...(!plan.runnerSettingsFingerprint && report.runnerConfig
+      ? [
+          "The runner-reported environment fingerprint is unverified because this legacy plan has no server snapshot.",
+        ]
+      : []),
     ...(report.commit
       ? []
       : ["No exact commit was supplied; this result is not attested to a repository revision."]),
