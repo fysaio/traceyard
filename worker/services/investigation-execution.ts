@@ -419,6 +419,15 @@ export async function recordInvestigationReport(
       "INVESTIGATION_ENVIRONMENT_UNKNOWN",
       "The runner did not report its test configuration, so this result cannot be retained as verified evidence.",
     );
+  if (
+    report.status !== "BLOCKED" &&
+    plan.runnerSettingsFingerprint &&
+    report.runnerConfig !== plan.runnerSettingsFingerprint
+  )
+    throw conflict(
+      "INVESTIGATION_ENVIRONMENT_MISMATCH",
+      "The runner test configuration differs from the investigation plan.",
+    );
   if (row.report_json) {
     const stored = JSON.parse(row.report_json) as Record<string, unknown>;
     const storedWithoutEvidence = { ...stored };
