@@ -232,7 +232,16 @@ describe("investigation execution lifecycle", () => {
       state: "FAILED",
       claim: "FAILED",
       revision: { commit: report.commit },
+      startedAt: null,
     });
+    const storedAttempt = await env.DB.prepare(
+      "SELECT updated_at,report_json FROM investigation_attempts WHERE request_id=?",
+    )
+      .bind(report.requestId)
+      .first<{ updated_at: string; report_json: string }>();
+    expect(JSON.parse(storedAttempt!.report_json).evidence.completedAt).toBe(
+      storedAttempt!.updated_at,
+    );
     await expect(
       recordInvestigationReport(env.DB, a.projectId, a.inv.id, {
         ...report,
@@ -258,6 +267,7 @@ describe("investigation execution lifecycle", () => {
       counts: { passed: 3, failed: 0, skipped: 0 },
       failures: [],
       message: "Independent run passed",
+      checks: [{ testPath: "test/actual.test.ts", status: "SUCCEEDED" as const }],
       exitCode: 0,
     };
     expect(second.inv.id).not.toBe(first.inv.id);
@@ -278,6 +288,14 @@ describe("investigation execution lifecycle", () => {
     expect(firstAfter.finding.summary).toContain(firstReport.message);
     expect(secondAfter.status).toBe("EVIDENCE_READY");
     expect(secondAfter.finding.summary).toContain(secondReport.message);
+    expect(secondAfter.execution?.evidence).toMatchObject({
+      source: "HOSTED_UNATTESTED",
+      scope: "FOCUSED",
+      state: "COMPLETED",
+      claim: "FOCUSED_PASS",
+      checks: [{ id: "test/actual.test.ts", status: "PASSED", required: false }],
+      startedAt: null,
+    });
     expect(firstAfter.id).not.toBe(secondAfter.id);
   });
   it("accepts concurrent identical reports once without contradictory evidence", async () => {
@@ -294,7 +312,13 @@ describe("investigation execution lifecycle", () => {
     )
       .bind(report.requestId)
       .first<{ report_json: string | null }>();
-    expect(JSON.parse(attempt!.report_json!)).toEqual(report);
+    const storedReport = JSON.parse(attempt!.report_json!);
+    delete storedReport.evidence;
+    expect(storedReport).toEqual(report);
+    expect(JSON.parse(attempt!.report_json!).evidence).toMatchObject({
+      source: "HOSTED_UNATTESTED",
+      startedAt: null,
+    });
     expect(
       await env.DB.prepare(
         "SELECT COUNT(*) AS count FROM investigation_evidence WHERE investigation_id=? AND kind='diagnostic'",
@@ -336,7 +360,9 @@ describe("investigation execution lifecycle", () => {
     )
       .bind(failed.requestId)
       .first<{ report_json: string | null }>();
-    expect(JSON.parse(stored!.report_json!)).toEqual(candidates[winnerIndex]);
+    const storedReport = JSON.parse(stored!.report_json!);
+    delete storedReport.evidence;
+    expect(storedReport).toEqual(candidates[winnerIndex]);
     const inv = await getInvestigation(env.DB, a.userId, a.projectId, a.inv.id);
     expect(inv.finding.summary).toContain(candidates[winnerIndex]!.message);
     expect(inv.evidence.filter((item) => item.kind === "diagnostic")).toHaveLength(1);
@@ -412,6 +438,7 @@ describe("investigation execution lifecycle", () => {
     const inv = await getInvestigation(env.DB, a.userId, a.projectId, a.inv.id);
     expect(inv.status).toBe("CANCELLED");
     expect(inv.evidence.filter((item) => item.kind === "diagnostic")).toHaveLength(0);
+  });
   it("discards a forged runner-supplied hosted-attested envelope", async () => {
     const a = await setup(),
       report = await seed(a);
@@ -452,6 +479,7 @@ describe("investigation execution lifecycle", () => {
       state: "FAILED",
       claim: "FAILED",
       revision: { commit: report.commit },
+      startedAt: null,
     });
     expect(persisted.evidence).not.toMatchObject({
       source: "HOSTED_ATTESTED",

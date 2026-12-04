@@ -320,7 +320,7 @@ export async function recordInvestigationReport(
 ) {
   const row = await db
     .prepare(
-      "SELECT a.id,a.plan_json,a.report_json,a.status,a.created_at,r.runner_id,r.snapshot_json,i.status AS investigation_status,EXISTS(SELECT 1 FROM investigation_attempts n WHERE n.investigation_id=a.investigation_id AND n.rowid>a.rowid) AS superseded FROM investigation_attempts a JOIN investigations i ON i.id=a.investigation_id JOIN repository_check_requests r ON r.id=a.request_id AND r.project_id=i.project_id WHERE a.investigation_id=? AND a.request_id=? AND i.project_id=?",
+      "SELECT a.id,a.plan_json,a.report_json,a.status,r.runner_id,r.snapshot_json,i.status AS investigation_status,EXISTS(SELECT 1 FROM investigation_attempts n WHERE n.investigation_id=a.investigation_id AND n.rowid>a.rowid) AS superseded FROM investigation_attempts a JOIN investigations i ON i.id=a.investigation_id JOIN repository_check_requests r ON r.id=a.request_id AND r.project_id=i.project_id WHERE a.investigation_id=? AND a.request_id=? AND i.project_id=?",
     )
     .bind(id, report.requestId, projectId)
     .first<{
@@ -328,7 +328,6 @@ export async function recordInvestigationReport(
       plan_json: string;
       report_json: string | null;
       status: string;
-      created_at: string;
       runner_id: string | null;
       snapshot_json: string;
       investigation_status: string;
@@ -420,10 +419,16 @@ export async function recordInvestigationReport(
       "INVESTIGATION_ENVIRONMENT_UNKNOWN",
       "The runner did not report its test configuration, so this result cannot be retained as verified evidence.",
     );
-  const evidence = await buildEvidenceEnvelope(projectId, row.id, row.created_at, plan, report);
-  const json = JSON.stringify(redact({ ...report, evidence }));
   if (row.report_json) {
-    if (row.report_json !== json)
+    const stored = JSON.parse(row.report_json) as Record<string, unknown>;
+    const storedWithoutEvidence = { ...stored };
+    delete storedWithoutEvidence.evidence;
+    const incomingWithoutEvidence = { ...report } as Record<string, unknown>;
+    delete incomingWithoutEvidence.evidence;
+    if (
+      canonicalJson(redact(storedWithoutEvidence)) !==
+      canonicalJson(redact(incomingWithoutEvidence))
+    )
       throw conflict("INVESTIGATION_REPORT_CHANGED", "A completed attempt cannot be overwritten.");
     return;
   }
@@ -467,6 +472,13 @@ export async function recordInvestigationReport(
           : "Inspect verification coverage before drawing broader conclusions.",
   };
   const at = nowIso();
+  const evidence = await buildEvidenceEnvelope(projectId, row.id, plan, report, at);
+  const json = JSON.stringify(redact({ ...report, evidence }));
+  const reportPayload = (value: Record<string, unknown>) => {
+    const withoutEvidence = { ...value };
+    delete withoutEvidence.evidence;
+    return canonicalJson(redact(withoutEvidence));
+  };
   await db.batch([
     db
       .prepare(
@@ -505,7 +517,11 @@ export async function recordInvestigationReport(
     .prepare("SELECT report_json FROM investigation_attempts WHERE id=?")
     .bind(row.id)
     .first<{ report_json: string | null }>();
-  if (retained?.report_json !== json)
+  if (
+    !retained?.report_json ||
+    reportPayload(JSON.parse(retained.report_json)) !==
+      reportPayload(report as unknown as Record<string, unknown>)
+  )
     throw conflict(
       "INVESTIGATION_REPORT_CHANGED",
       "The result conflicted with a completed or cancelled attempt.",
@@ -515,9 +531,9 @@ export async function recordInvestigationReport(
 async function buildEvidenceEnvelope(
   projectId: string,
   attemptId: string,
-  attemptCreatedAt: string,
   plan: InvestigationPlan,
   report: InvestigationReport,
+  reportReceivedAt: string,
 ) {
   const checks = (
     report.checks?.length
@@ -559,11 +575,9 @@ async function buildEvidenceEnvelope(
   const worktreeFingerprint = report.commit
     ? null
     : await sha256Hex(canonicalJson({ projectId, attemptId, command: report.command }));
-  const attemptTime = new Date(attemptCreatedAt).getTime();
-  const startedAt = new Date(attemptTime - report.durationMs).toISOString();
-  const completedAt = report.status === "BLOCKED" ? null : new Date(attemptTime).toISOString();
   const limitations = [
     "These results cover the selected test execution, not the entire application.",
+    "The runner did not provide an authoritative execution-start timestamp; startedAt is null.",
     ...(report.coverage?.omittedTests
       ? [`${report.coverage.omittedTests} related test file(s) were not executed.`]
       : []),
@@ -597,8 +611,8 @@ async function buildEvidenceEnvelope(
         : report.status === "BLOCKED"
           ? "Resolve the reported prerequisite or select an indexed test."
           : "Inspect verification coverage before drawing broader conclusions.",
-    startedAt,
-    completedAt,
+    startedAt: null,
+    completedAt: report.status === "BLOCKED" ? null : reportReceivedAt,
   });
 }
 
