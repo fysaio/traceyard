@@ -38,7 +38,7 @@ export interface EvidenceEnvelope {
   checks: EvidenceCheck[];
   limitations: string[];
   next?: string;
-  startedAt: string;
+  startedAt: string | null;
   completedAt: string | null;
 }
 export interface EvidenceClaimSummary {
@@ -73,7 +73,7 @@ export function buildEvidenceEnvelope(input: {
   checks: EvidenceCheck[];
   limitations?: string[];
   next?: string;
-  startedAt: string;
+  startedAt: string | null;
   completedAt: string | null;
 }): EvidenceEnvelope;
 export function evidenceClaimSummary(envelope: EvidenceEnvelope): EvidenceClaimSummary;

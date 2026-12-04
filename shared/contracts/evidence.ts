@@ -103,7 +103,9 @@ export const evidenceEnvelopeSchema = z
     limitations: z.array(z.string().min(1).max(500)).max(100),
     /** The next step for a person or agent. Optional so older envelopes still parse. */
     next: z.string().min(1).max(500).optional(),
-    startedAt: z.string().datetime({ offset: true }),
+    // A runner report does not establish when execution actually started.
+    // Keep this nullable rather than deriving it from an untrusted duration.
+    startedAt: z.string().datetime({ offset: true }).nullable(),
     completedAt: z.string().datetime({ offset: true }).nullable(),
   })
   .strict()

@@ -66,6 +66,11 @@ async function fixture(baselineOverrides: Partial<InvestigationReport> = {}) {
     projectId,
     investigationRequestSchema.parse({ question: "Investigate sum" }),
   );
+  const runnerSettingsFingerprint = await investigationRunnerSettingsFingerprint({
+    directory: ".",
+    startScript: "",
+    port: 3000,
+  });
   const report: InvestigationReport = {
     requestId: "req_" + "a".repeat(32),
     runId: "local-baseline",
@@ -75,7 +80,7 @@ async function fixture(baselineOverrides: Partial<InvestigationReport> = {}) {
     counts: { passed: 0, failed: 1, skipped: 0 },
     failures: [{ file: "sum.test.ts", name: "adds", message: "Expected 3, received -1" }],
     message: "One failed test",
-    runnerConfig: "1".repeat(64),
+    runnerConfig: runnerSettingsFingerprint,
     durationMs: 200,
     exitCode: 1,
     truncated: false,
@@ -91,11 +96,7 @@ async function fixture(baselineOverrides: Partial<InvestigationReport> = {}) {
       report.requestId,
       JSON.stringify({
         policyFingerprint: await investigationPolicyFingerprint(),
-        runnerSettingsFingerprint: await investigationRunnerSettingsFingerprint({
-          directory: ".",
-          startScript: "",
-          port: 3000,
-        }),
+        runnerSettingsFingerprint,
       }),
       JSON.stringify(report),
       at,
@@ -161,6 +162,11 @@ async function complete(
 ) {
   const inv = await getInvestigation(env.DB, a.userId, a.projectId, candidateId),
     attempt = inv.attempts![0]!;
+  const plan = JSON.parse(
+    (await env.DB.prepare("SELECT plan_json FROM investigation_attempts WHERE id=?")
+      .bind(attempt.id)
+      .first<{ plan_json: string }>())!.plan_json,
+  ) as { runnerSettingsFingerprint?: string };
   await env.DB.prepare(
     "UPDATE repository_check_requests SET runner_id='local-candidate' WHERE id=?",
   )
@@ -181,6 +187,7 @@ async function complete(
     failures: [],
     message: "One test passed",
     exitCode: 0,
+    runnerConfig: plan.runnerSettingsFingerprint,
     ...overrides,
   });
 }
@@ -258,6 +265,11 @@ describe("repair verification", () => {
       ),
       env.DB.prepare("UPDATE investigations SET status='EXECUTING' WHERE id=?").bind(v.candidateId),
     ]);
+    const latestPlan = JSON.parse(
+      (await env.DB.prepare("SELECT plan_json FROM investigation_attempts WHERE id=?")
+        .bind(latest!.id)
+        .first<{ plan_json: string }>())!.plan_json,
+    ) as { runnerSettingsFingerprint?: string };
     await recordInvestigationReport(env.DB, a.projectId, v.candidateId, {
       ...a.report,
       requestId: latest!.request_id,
@@ -268,6 +280,7 @@ describe("repair verification", () => {
       failures: [],
       message: "Retry passed",
       exitCode: 0,
+      runnerConfig: latestPlan.runnerSettingsFingerprint,
     });
     expect(await getVerification(configured, a.userId, a.projectId, v.id)).toMatchObject({
       verdict: "PASSED",
@@ -376,9 +389,7 @@ describe("repair verification", () => {
     });
     expect(result.metrics.agentTokens).toBeNull();
   });
-  it("treats a changed runner configuration as a changed test input", async () => {
-    // A hostile fix that points the test script at a lenient config file whose
-    // name matches no test-input rule.
+  it("rejects a changed runner configuration before recording the result", async () => {
     const a = await fixture({ runnerConfig: "1".repeat(64) }),
       v = await createVerification(
         configured,
@@ -389,11 +400,9 @@ describe("repair verification", () => {
         undefined,
         github(["package.json", "lenient.js", "boot.js"]),
       );
-    await complete(a, v.candidateId, { runnerConfig: "2".repeat(64) });
-    const result = await getVerification(configured, a.userId, a.projectId, v.id);
-    expect(result.verdict).toBe("REVIEW_TEST_CHANGES");
-    expect(result.changedTests).toEqual(["package.json"]);
-    expect(result.evidence.claim).toBe("INCONCLUSIVE");
+    await expect(
+      complete(a, v.candidateId, { runnerConfig: "2".repeat(64) }),
+    ).rejects.toMatchObject({ code: "INVESTIGATION_ENVIRONMENT_MISMATCH" });
   });
   it("requires matching server-snapshotted runner settings across attempts", async () => {
     const a = await fixture();
@@ -469,7 +478,7 @@ describe("repair verification", () => {
         undefined,
         github(["sum.ts"]),
       );
-    await complete(a, v.candidateId, { runnerConfig: "2".repeat(64) });
+    await complete(a, v.candidateId);
     const result = await getVerification(configured, a.userId, a.projectId, v.id);
     expect(result.verdict).toBe("INCONCLUSIVE");
     expect(result.limitations.join(" ")).toContain("runner configuration");
@@ -522,7 +531,7 @@ describe("repair verification", () => {
       required: false,
     });
   });
-  it("needs review when an unrecorded runner configuration sits beside a changed package.json", async () => {
+  it("rejects an unrecorded runner configuration beside a changed package.json", async () => {
     const b = await fixture(),
       w = await createVerification(
         configured,
@@ -533,10 +542,9 @@ describe("repair verification", () => {
         undefined,
         github(["sum.ts", "package.json"]),
       );
-    await complete(b, w.candidateId, { runnerConfig: "2".repeat(64) });
-    const flagged = await getVerification(configured, b.userId, b.projectId, w.id);
-    expect(flagged.verdict).toBe("REVIEW_TEST_CHANGES");
-    expect(flagged.changedTests).toEqual(["package.json"]);
+    await expect(
+      complete(b, w.candidateId, { runnerConfig: "2".repeat(64) }),
+    ).rejects.toMatchObject({ code: "INVESTIGATION_ENVIRONMENT_MISMATCH" });
   });
   it("keeps a passing result inconclusive when changed-file integrity is incomplete", async () => {
     const a = await fixture(),

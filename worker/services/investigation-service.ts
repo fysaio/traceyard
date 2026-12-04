@@ -155,6 +155,7 @@ export async function getInvestigation(
             coverage: report.coverage,
             output: report.output,
             flakeRuns: report.flakeRuns,
+            evidence: report.evidence,
           },
         }
       : {}),

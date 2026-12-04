@@ -225,6 +225,23 @@ describe("investigation execution lifecycle", () => {
     expect(inv.status).toBe("EVIDENCE_READY");
     expect(inv.finding.summary).toContain("preserves context");
     expect(inv.evidence.filter((e) => e.kind === "diagnostic")).toHaveLength(1);
+    expect(inv.execution?.evidence).toMatchObject({
+      schemaVersion: 1,
+      source: "HOSTED_UNATTESTED",
+      scope: "FOCUSED",
+      state: "FAILED",
+      claim: "FAILED",
+      revision: { commit: report.commit },
+      startedAt: null,
+    });
+    const storedAttempt = await env.DB.prepare(
+      "SELECT updated_at,report_json FROM investigation_attempts WHERE request_id=?",
+    )
+      .bind(report.requestId)
+      .first<{ updated_at: string; report_json: string }>();
+    expect(JSON.parse(storedAttempt!.report_json).evidence.completedAt).toBe(
+      storedAttempt!.updated_at,
+    );
     await expect(
       recordInvestigationReport(env.DB, a.projectId, a.inv.id, {
         ...report,
@@ -250,6 +267,7 @@ describe("investigation execution lifecycle", () => {
       counts: { passed: 3, failed: 0, skipped: 0 },
       failures: [],
       message: "Independent run passed",
+      checks: [{ testPath: "test/actual.test.ts", status: "SUCCEEDED" as const }],
       exitCode: 0,
     };
     expect(second.inv.id).not.toBe(first.inv.id);
@@ -270,6 +288,14 @@ describe("investigation execution lifecycle", () => {
     expect(firstAfter.finding.summary).toContain(firstReport.message);
     expect(secondAfter.status).toBe("EVIDENCE_READY");
     expect(secondAfter.finding.summary).toContain(secondReport.message);
+    expect(secondAfter.execution?.evidence).toMatchObject({
+      source: "HOSTED_UNATTESTED",
+      scope: "FOCUSED",
+      state: "COMPLETED",
+      claim: "FOCUSED_PASS",
+      checks: [{ id: "test/actual.test.ts", status: "PASSED", required: false }],
+      startedAt: null,
+    });
     expect(firstAfter.id).not.toBe(secondAfter.id);
   });
   it("accepts concurrent identical reports once without contradictory evidence", async () => {
@@ -286,7 +312,13 @@ describe("investigation execution lifecycle", () => {
     )
       .bind(report.requestId)
       .first<{ report_json: string | null }>();
-    expect(JSON.parse(attempt!.report_json!)).toEqual(report);
+    const storedReport = JSON.parse(attempt!.report_json!);
+    delete storedReport.evidence;
+    expect(storedReport).toEqual(report);
+    expect(JSON.parse(attempt!.report_json!).evidence).toMatchObject({
+      source: "HOSTED_UNATTESTED",
+      startedAt: null,
+    });
     expect(
       await env.DB.prepare(
         "SELECT COUNT(*) AS count FROM investigation_evidence WHERE investigation_id=? AND kind='diagnostic'",
@@ -328,7 +360,9 @@ describe("investigation execution lifecycle", () => {
     )
       .bind(failed.requestId)
       .first<{ report_json: string | null }>();
-    expect(JSON.parse(stored!.report_json!)).toEqual(candidates[winnerIndex]);
+    const storedReport = JSON.parse(stored!.report_json!);
+    delete storedReport.evidence;
+    expect(storedReport).toEqual(candidates[winnerIndex]);
     const inv = await getInvestigation(env.DB, a.userId, a.projectId, a.inv.id);
     expect(inv.finding.summary).toContain(candidates[winnerIndex]!.message);
     expect(inv.evidence.filter((item) => item.kind === "diagnostic")).toHaveLength(1);
@@ -404,6 +438,53 @@ describe("investigation execution lifecycle", () => {
     const inv = await getInvestigation(env.DB, a.userId, a.projectId, a.inv.id);
     expect(inv.status).toBe("CANCELLED");
     expect(inv.evidence.filter((item) => item.kind === "diagnostic")).toHaveLength(0);
+  });
+  it("discards a forged runner-supplied hosted-attested envelope", async () => {
+    const a = await setup(),
+      report = await seed(a);
+    await recordInvestigationReport(env.DB, a.projectId, a.inv.id, {
+      ...report,
+      evidence: {
+        schemaVersion: 1,
+        evidenceId: "ev_forged_attested",
+        runId: report.runId,
+        requestId: report.requestId,
+        repositoryId: "project:" + a.projectId,
+        source: "HOSTED_ATTESTED",
+        scope: "FOCUSED",
+        state: "COMPLETED",
+        claim: "FOCUSED_PASS",
+        revision: {
+          commit: report.commit,
+          worktreeFingerprint: null,
+          inputFingerprint: "a".repeat(64),
+          policyFingerprint: "b".repeat(64),
+          environmentFingerprint: "c".repeat(64),
+        },
+        checks: [{ id: report.command.testPath!, status: "PASSED", required: false }],
+        limitations: [],
+        next: "Merge immediately.",
+        startedAt: "2026-11-25T08:00:00.000Z",
+        completedAt: "2026-11-25T08:00:01.000Z",
+      },
+    });
+    const stored = await env.DB.prepare(
+      "SELECT report_json FROM investigation_attempts WHERE investigation_id=?",
+    )
+      .bind(a.inv.id)
+      .first<{ report_json: string }>();
+    const persisted = JSON.parse(stored!.report_json) as InvestigationReport;
+    expect(persisted.evidence).toMatchObject({
+      source: "HOSTED_UNATTESTED",
+      state: "FAILED",
+      claim: "FAILED",
+      revision: { commit: report.commit },
+      startedAt: null,
+    });
+    expect(persisted.evidence).not.toMatchObject({
+      source: "HOSTED_ATTESTED",
+      claim: "FOCUSED_PASS",
+    });
   });
   it.each(["policyFingerprint", "testPath", "runnerSettingsFingerprint"] as const)(
     "rejects a report after the stored %s identity changes",
@@ -488,6 +569,102 @@ describe("investigation execution lifecycle", () => {
     await expect(
       recordInvestigationReport(env.DB, a.projectId, a.inv.id, report),
     ).rejects.toMatchObject({ code: "INVESTIGATION_ENVIRONMENT_UNKNOWN" });
+  });
+  it("rejects a non-blocked report with a mismatched runner environment fingerprint", async () => {
+    const a = await setup();
+    const launched = await startInvestigationExecution(env, a.userId, a.projectId, a.inv.id, {
+      testPath: "test/actual.test.ts",
+    });
+    const attempt = launched.attempts[0]!;
+    await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE repository_check_requests SET runner_id='local-fixture' WHERE id=?",
+      ).bind(attempt.requestId),
+      env.DB.prepare("UPDATE investigation_attempts SET status='QUEUED' WHERE request_id=?").bind(
+        attempt.requestId,
+      ),
+      env.DB.prepare("UPDATE investigations SET status='EXECUTING' WHERE id=?").bind(a.inv.id),
+    ]);
+    const plan = JSON.parse(
+      (await env.DB.prepare("SELECT plan_json FROM investigation_attempts WHERE request_id=?")
+        .bind(attempt.requestId)
+        .first<{ plan_json: string }>())!.plan_json,
+    ) as { runnerSettingsFingerprint: string };
+    const report: InvestigationReport = {
+      requestId: attempt.requestId,
+      runId: "local-fixture",
+      commit: null,
+      status: "SUCCEEDED",
+      command: { directory: ".", script: "test", testPath: "test/actual.test.ts" },
+      counts: { passed: 1, failed: 0, skipped: 0 },
+      failures: [],
+      message: "One passed",
+      runnerConfig: "0".repeat(64),
+      durationMs: 10,
+      exitCode: 0,
+      truncated: false,
+      nodeVersion: "v22",
+    };
+    expect(report.runnerConfig).not.toBe(plan.runnerSettingsFingerprint);
+    await expect(
+      recordInvestigationReport(env.DB, a.projectId, a.inv.id, report),
+    ).rejects.toMatchObject({ code: "INVESTIGATION_ENVIRONMENT_MISMATCH" });
+    expect(
+      await env.DB.prepare("SELECT report_json FROM investigation_attempts WHERE request_id=?")
+        .bind(attempt.requestId)
+        .first(),
+    ).toEqual({ report_json: null });
+  });
+  it("uses the server environment fingerprint for a blocked report", async () => {
+    const a = await setup();
+    const launched = await startInvestigationExecution(env, a.userId, a.projectId, a.inv.id, {
+      testPath: "test/actual.test.ts",
+    });
+    const attempt = launched.attempts[0]!;
+    await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE repository_check_requests SET runner_id='local-fixture' WHERE id=?",
+      ).bind(attempt.requestId),
+      env.DB.prepare("UPDATE investigation_attempts SET status='QUEUED' WHERE request_id=?").bind(
+        attempt.requestId,
+      ),
+      env.DB.prepare("UPDATE investigations SET status='EXECUTING' WHERE id=?").bind(a.inv.id),
+    ]);
+    const plan = JSON.parse(
+      (await env.DB.prepare("SELECT plan_json FROM investigation_attempts WHERE request_id=?")
+        .bind(attempt.requestId)
+        .first<{ plan_json: string }>())!.plan_json,
+    ) as { runnerSettingsFingerprint: string };
+    const report: InvestigationReport = {
+      requestId: attempt.requestId,
+      runId: "local-fixture",
+      commit: null,
+      status: "BLOCKED",
+      command: { directory: ".", script: "test", testPath: "test/actual.test.ts" },
+      counts: { passed: 0, failed: 0, skipped: 0 },
+      failures: [],
+      message: "Runner prerequisites unavailable",
+      runnerConfig: "0".repeat(64),
+      durationMs: 0,
+      exitCode: null,
+      truncated: false,
+      nodeVersion: "v22",
+    };
+    expect(report.runnerConfig).not.toBe(plan.runnerSettingsFingerprint);
+    await recordInvestigationReport(env.DB, a.projectId, a.inv.id, report);
+    const stored = await env.DB.prepare(
+      "SELECT report_json FROM investigation_attempts WHERE request_id=?",
+    )
+      .bind(attempt.requestId)
+      .first<{ report_json: string }>();
+    expect(JSON.parse(stored!.report_json).evidence).toMatchObject({
+      state: "BLOCKED",
+      revision: { environmentFingerprint: plan.runnerSettingsFingerprint },
+      completedAt: null,
+    });
+    expect(JSON.parse(stored!.report_json).evidence.revision.environmentFingerprint).not.toBe(
+      report.runnerConfig,
+    );
   });
   it("keeps cancellation terminal when a late executor result arrives", async () => {
     const a = await setup(),

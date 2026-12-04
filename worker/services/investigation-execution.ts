@@ -15,7 +15,11 @@ import {
 } from "./investigation-service";
 import { getRecording } from "./recording-service";
 import type { InvestigationRequest } from "../../shared/contracts/investigations";
-import { canonicalJson } from "../../shared/contracts/evidence";
+import {
+  canonicalJson,
+  deriveEvidenceOutcome,
+  evidenceEnvelopeSchema,
+} from "../../shared/contracts/evidence";
 import { runnerConfigSchema } from "../../shared/repository/workspace";
 import { sha256Hex } from "../lib/crypto";
 
@@ -415,9 +419,25 @@ export async function recordInvestigationReport(
       "INVESTIGATION_ENVIRONMENT_UNKNOWN",
       "The runner did not report its test configuration, so this result cannot be retained as verified evidence.",
     );
-  const json = JSON.stringify(redact(report));
+  if (
+    report.status !== "BLOCKED" &&
+    plan.runnerSettingsFingerprint &&
+    report.runnerConfig !== plan.runnerSettingsFingerprint
+  )
+    throw conflict(
+      "INVESTIGATION_ENVIRONMENT_MISMATCH",
+      "The runner test configuration differs from the investigation plan.",
+    );
   if (row.report_json) {
-    if (row.report_json !== json)
+    const stored = JSON.parse(row.report_json) as Record<string, unknown>;
+    const storedWithoutEvidence = { ...stored };
+    delete storedWithoutEvidence.evidence;
+    const incomingWithoutEvidence = { ...report } as Record<string, unknown>;
+    delete incomingWithoutEvidence.evidence;
+    if (
+      canonicalJson(redact(storedWithoutEvidence)) !==
+      canonicalJson(redact(incomingWithoutEvidence))
+    )
       throw conflict("INVESTIGATION_REPORT_CHANGED", "A completed attempt cannot be overwritten.");
     return;
   }
@@ -461,6 +481,13 @@ export async function recordInvestigationReport(
           : "Inspect verification coverage before drawing broader conclusions.",
   };
   const at = nowIso();
+  const evidence = await buildEvidenceEnvelope(projectId, row.id, plan, report, at);
+  const json = JSON.stringify(redact({ ...report, evidence }));
+  const reportPayload = (value: Record<string, unknown>) => {
+    const withoutEvidence = { ...value };
+    delete withoutEvidence.evidence;
+    return canonicalJson(redact(withoutEvidence));
+  };
   await db.batch([
     db
       .prepare(
@@ -499,12 +526,110 @@ export async function recordInvestigationReport(
     .prepare("SELECT report_json FROM investigation_attempts WHERE id=?")
     .bind(row.id)
     .first<{ report_json: string | null }>();
-  if (retained?.report_json !== json)
+  if (
+    !retained?.report_json ||
+    reportPayload(JSON.parse(retained.report_json)) !==
+      reportPayload(report as unknown as Record<string, unknown>)
+  )
     throw conflict(
       "INVESTIGATION_REPORT_CHANGED",
       "The result conflicted with a completed or cancelled attempt.",
     );
 }
+
+async function buildEvidenceEnvelope(
+  projectId: string,
+  attemptId: string,
+  plan: InvestigationPlan,
+  report: InvestigationReport,
+  reportReceivedAt: string,
+) {
+  const checks = (
+    report.checks?.length
+      ? report.checks.map((check) => ({
+          id: check.testPath,
+          status:
+            check.status === "SUCCEEDED"
+              ? ("PASSED" as const)
+              : check.status === "FAILED"
+                ? ("FAILED" as const)
+                : ("BLOCKED" as const),
+          required: false,
+        }))
+      : [
+          {
+            id: report.command.testPath ?? "selected-test",
+            status:
+              report.status === "SUCCEEDED"
+                ? ("PASSED" as const)
+                : report.status === "FAILED"
+                  ? ("FAILED" as const)
+                  : ("BLOCKED" as const),
+            required: false,
+          },
+        ]
+  ) satisfies Array<{
+    id: string;
+    status: "PASSED" | "FAILED" | "BLOCKED";
+    required: boolean;
+  }>;
+  const state = report.status === "SUCCEEDED" ? "COMPLETED" : report.status;
+  const outcome = deriveEvidenceOutcome({ state, scope: "FOCUSED", checks });
+  const inputFingerprint = plan.inputFingerprint ?? (await investigationInputFingerprint(plan));
+  const policyFingerprint = plan.policyFingerprint ?? (await investigationPolicyFingerprint());
+  const environmentFingerprint =
+    plan.runnerSettingsFingerprint ??
+    report.runnerConfig ??
+    (await sha256Hex(canonicalJson({ nodeVersion: report.nodeVersion })));
+  const worktreeFingerprint = report.commit
+    ? null
+    : await sha256Hex(canonicalJson({ projectId, attemptId, command: report.command }));
+  const limitations = [
+    "These results cover the selected test execution, not the entire application.",
+    "The runner did not provide an authoritative execution-start timestamp; startedAt is null.",
+    ...(report.coverage?.omittedTests
+      ? [`${report.coverage.omittedTests} related test file(s) were not executed.`]
+      : []),
+    ...(report.truncated ? ["Failure evidence was truncated; not all details are retained."] : []),
+    ...(!plan.runnerSettingsFingerprint && report.runnerConfig
+      ? [
+          "The runner-reported environment fingerprint is unverified because this legacy plan has no server snapshot.",
+        ]
+      : []),
+    ...(report.commit
+      ? []
+      : ["No exact commit was supplied; this result is not attested to a repository revision."]),
+  ];
+  return evidenceEnvelopeSchema.parse({
+    schemaVersion: 1,
+    evidenceId: `ev_${attemptId}`,
+    runId: report.runId,
+    requestId: report.requestId,
+    repositoryId: `project:${projectId}`,
+    source: report.commit ? "HOSTED_UNATTESTED" : "LOCAL_PROVISIONAL",
+    scope: "FOCUSED",
+    state: outcome.state,
+    claim: outcome.claim,
+    revision: {
+      commit: report.commit,
+      worktreeFingerprint,
+      inputFingerprint,
+      policyFingerprint,
+      environmentFingerprint,
+    },
+    checks,
+    limitations,
+    next:
+      report.status === "FAILED"
+        ? "Inspect the failure evidence, repair the relevant code, then verify the candidate."
+        : report.status === "BLOCKED"
+          ? "Resolve the reported prerequisite or select an indexed test."
+          : "Inspect verification coverage before drawing broader conclusions.",
+    startedAt: null,
+    completedAt: report.status === "BLOCKED" ? null : reportReceivedAt,
+  });
+}
+
 export async function cancelInvestigation(
   db: D1Database,
   userId: string,
