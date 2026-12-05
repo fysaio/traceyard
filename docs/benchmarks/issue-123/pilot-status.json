@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "issue": 123,
+  "status": "pilot_ready",
+  "checkedAt": "2026-12-05T13:30:25Z",
+  "agent": {
+    "runtime": "Manus task runtime",
+    "profile": "manus-1.6-lite",
+    "localCliBinariesFound": [],
+    "providerTokenUsage": "unavailable"
+  },
+  "localTreatmentSmokeTest": {
+    "status": "passed",
+    "fixture": "examples/contributor-fixture",
+    "operations": [
+      "TraceYard CLI repro returned REPRODUCED for the pinned broken commit",
+      "TraceYard CLI verify returned FIXED with FOCUSED_PASS and FOCUSED scope",
+      "Independent verifier returned CORRECT for the source-only repair"
+    ],
+    "traceyardRuntimeChanged": false
+  },
+  "freshManusSessionCheck": {
+    "status": "github_clone_and_cli_passed",
+    "probeTaskId": "C8nnNH2JGtKUzrntq5ccmr",
+    "cloneHead": "cf1c6d4fe869133f80eb0c2d2d8acbe1bd7e6c55",
+    "cloneMs": 496.726,
+    "npmCiMs": 27583.036,
+    "fixtureCreationMs": 76.424,
+    "cliInvocationMs": 1174.574,
+    "controlTreatmentParityPlan": "Each fresh task will clone the same benchmark branch and generate the same frozen fixture commit; treatment additionally uses the existing CLI from that clone.",
+    "setupTimePolicy": "Clone, npm ci, and fixture creation are recorded separately from agent task elapsed time."
+  },
+  "limitations": [
+    "The current Manus task replay exposes no provider token usage metadata.",
+    "The fresh-sandbox probe used normal public Git access; no GitHub connector or new transport was required.",
+    "No Manus agent token or credit value was used as token usage."
+  ]
+}
