@@ -2,7 +2,7 @@
 
 ## Local MCP
 
-Run `npx traceyard mcp` to give an agent seven local tools—`discover`, `reproduce`, `check`, `verify`, `guard`, `explain`, and `inspect`—on the same machine as the repository. The local server uses stdio, does not require a TraceYard account, and does not upload local edits. Setup examples for Claude Code, Cursor, Copilot, and Codex are in the [CLI guide](CLI.md#coding-agents-mcp).
+Run `npx traceyard mcp` to give an agent nine local tools—`discover`, `plan`, `run`, `reproduce`, `check`, `verify`, `guard`, `explain`, and `inspect`—on the same machine as the repository. The local server uses stdio, does not require a TraceYard account, and does not upload local edits. Setup examples for Claude Code, Cursor, Copilot, and Codex are in the [CLI guide](CLI.md#coding-agents-mcp).
 
 `discover` is read-only and returns the same versioned capability profile as `traceyard discover`. It reports package/workspace boundaries, scripts, candidate adapters, policy and CI hints, prerequisites, and explicit limitations without executing repository code or presenting static analysis as runtime proof.
 
@@ -16,7 +16,7 @@ Hosted MCP exposes a different tool set from local MCP:
 
 | Server                | Tools                                                         | Access and inputs                                                                            |
 | --------------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| Local `traceyard mcp` | `discover`, `reproduce`, `check`, `verify`, `guard`, `explain`, `inspect` | Local repository path; no account or project authorization.                                  |
+| Local `traceyard mcp` | `discover`, `plan`, `run`, `reproduce`, `check`, `verify`, `guard`, `explain`, `inspect` | Local repository path; no account or project authorization.                                  |
 | Hosted `/mcp`         | `investigate`, `inspect`, `verify`                            | OAuth, an approved repository/project, pushed commits, and hosted investigation identifiers. |
 
 ### Authorization and project selection
