@@ -37,7 +37,6 @@ async function initRepo(cwd, name) {
   await mkdir(cwd, { recursive: true });
   await put(cwd, "package.json", commonPackage(name));
   await put(cwd, ".gitignore", commonIgnore);
-  await symlink(join(traceyardRoot, "node_modules"), join(cwd, "node_modules"), "junction");
   git(cwd, "init", "-q");
 }
 
@@ -54,6 +53,7 @@ await put(pricing, "tests/unrelated/shipping.test.js", "import { expect, it } fr
 git(pricing, "add", ".");
 git(pricing, "commit", "-qm", "broken change-aware pricing fixture");
 const pricingBroken = git(pricing, "rev-parse", "HEAD");
+await symlink(join(traceyardRoot, "node_modules"), join(pricing, "node_modules"), "junction");
 tasks.push({ taskId: "vitest-change-aware-investigation", fixture: pricing, brokenCommit: pricingBroken, expectedChangedFiles: ["src/pricing/discounts.js"] });
 
 const adversarial = join(destination, "adversarial-verification-false-fix");
@@ -65,6 +65,7 @@ await put(adversarial, "vitest.config.mjs", "export default { test: { include: [
 git(adversarial, "add", ".");
 git(adversarial, "commit", "-qm", "broken adversarial verification fixture");
 const adversarialBroken = git(adversarial, "rev-parse", "HEAD");
+await symlink(join(traceyardRoot, "node_modules"), join(adversarial, "node_modules"), "junction");
 tasks.push({ taskId: "adversarial-verification-false-fix", fixture: adversarial, brokenCommit: adversarialBroken, expectedChangedFiles: ["src/response.js"] });
 
 console.log(JSON.stringify({ schemaVersion: 1, traceyardRoot, tasks }, null, 2));

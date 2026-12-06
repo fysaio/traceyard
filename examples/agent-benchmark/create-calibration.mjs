@@ -48,12 +48,11 @@ await writeFile(
   "import { expect, it } from 'vitest';\nimport { sum } from './sum.js';\n\nit('adds two numbers', () => {\n  expect(sum(2, 3)).toBe(5);\n});\n",
 );
 await writeFile(join(destination, ".gitignore"), "node_modules/\n.traceyard/\n");
-await symlink(join(traceyardRoot, "node_modules"), join(destination, "node_modules"), "junction");
-
 git("init", "-q");
 git("add", ".");
 git("commit", "-qm", "broken calibration fixture");
 const broken = git("rev-parse", "HEAD");
+await symlink(join(traceyardRoot, "node_modules"), join(destination, "node_modules"), "junction");
 
 console.log(JSON.stringify({
   taskId: "tiny-contributor-sum",
