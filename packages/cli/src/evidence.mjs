@@ -102,10 +102,16 @@ export function singleRunEnvelope({
       state = "STALE";
       limitations.push("The working tree changed while the test ran, so this result is stale.");
     }
+    if (!worktree.complete) {
+      state = "STALE";
+      limitations.push("Fingerprinting could not establish which input changed or was unclassified.");
+    }
     if (!worktree.complete)
       limitations.push(
         "The working-tree fingerprint does not cover every untracked file, so some edits may go undetected.",
       );
+    for (const error of worktree.errors ?? [])
+      limitations.push(`The working-tree fingerprint could not classify ${error}.`);
   }
   const evidenceId = evidenceIdFor(run);
   return buildEvidenceEnvelope({

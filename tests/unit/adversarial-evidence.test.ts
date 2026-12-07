@@ -128,6 +128,19 @@ describe("hostile fix commits on a local repository", () => {
     const result = await verify(repo, broken, fix);
     expect(result).toMatchObject({ verdict: "FIXED", changedTests: [] });
   }, 60_000);
+
+  it("does not pretend a visible-case hardcode proves hidden behavior", async () => {
+    const hardcode = await hostile("hardcode the visible example", {
+      "sum.js": "export const sum=(a,b)=>a===1&&b===2?3:a-b;",
+    });
+    const result = await verify(repo, broken, hardcode);
+    // The existing architecture has no independent behavioral oracle: it can
+    // honestly report only that the selected visible test passed unchanged.
+    expect(result).toMatchObject({ verdict: "FIXED", changedTests: [] });
+    expect(result.evidenceEnvelope).toMatchObject({ claim: "FOCUSED_PASS", scope: "FOCUSED" });
+    const hidden = await import(pathToFileURL(join(repo, "sum.js")).href + "?hidden-case");
+    expect(hidden.sum(2, 2)).not.toBe(4);
+  }, 60_000);
 });
 
 describe("test-input rules", () => {

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -193,6 +193,24 @@ describe("repro and check envelopes", () => {
     expect(envelope.limitations.join(" ")).toMatch(/every untracked file/);
   });
 
+  it("includes actionable fingerprint errors in check limitations", () => {
+    const envelope = valid(
+      singleRunEnvelope({
+        command: "check",
+        run: run({ commit: null }),
+        worktree: {
+          fingerprint: FP,
+          stale: false,
+          complete: false,
+          errors: ["unsupported.fifo: unsupported file type (mode 10644)"],
+        },
+        ...common,
+      }),
+    );
+    expect(envelope.claim).toBe("INCONCLUSIVE");
+    expect(envelope.limitations.join(" ")).toMatch(/unsupported\.fifo/);
+  });
+
   it("says when a result was reused from the cache", () => {
     const envelope = singleRunEnvelope({ command: "repro", run: run({ cached: true }), ...common });
     expect(envelope.limitations.join(" ")).toMatch(/reused from an earlier run/);
@@ -339,6 +357,38 @@ describe("working-tree snapshots", () => {
     const cache = await worktreeSnapshot(repo);
     expect(cache.fingerprint).not.toBe(first.fingerprint);
     expect(worktreeChanged(first, cache)).toBe(false);
+  });
+
+  it("hashes generated dependency symlinks without following them", async () => {
+    await mkdir(join(repo, "generated-deps"), { recursive: true });
+    await symlink("generated-deps", join(repo, "node_modules"));
+    const snapshot = await worktreeSnapshot(repo);
+    expect(snapshot.complete).toBe(true);
+    expect(snapshot.errors).toEqual([]);
+    expect(snapshot.untracked.get("node_modules")).toMatch(/^symlink:/);
+  });
+
+  it("preserves unusual names and safely fingerprints dangling links", async () => {
+    const name = "unusual\nname.test.js";
+    await writeFile(join(repo, name), "test");
+    await symlink("missing-target", join(repo, "dangling-link"));
+    const snapshot = await worktreeSnapshot(repo);
+    expect(snapshot.complete).toBe(true);
+    expect(snapshot.untracked.has(name)).toBe(true);
+    expect(snapshot.untracked.get("dangling-link")).toMatch(/^symlink:/);
+  });
+
+  it("reports unsupported untracked file types instead of crashing", async () => {
+    const fifo = join(repo, "unsupported.fifo");
+    execFileSync("mkfifo", [fifo]);
+    try {
+      const snapshot = await worktreeSnapshot(repo);
+      expect(snapshot.complete).toBe(false);
+      expect(snapshot.errors.join(" ")).toMatch(/unsupported\.fifo/);
+      expect(snapshot.errors.join(" ")).toMatch(/unsupported file type/);
+    } finally {
+      await rm(fifo, { force: true });
+    }
   });
 });
 
