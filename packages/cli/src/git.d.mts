@@ -7,14 +7,16 @@ export function githubRepository(repo: string): Promise<string | null>;
 export function headCommit(repo: string): Promise<string | null>;
 export function showFile(repo: string, commit: string | null, path: string): Promise<string | null>;
 export interface WorktreeSnapshot {
-  /** SHA-256 over HEAD, the tracked diff and every hashed untracked file. */
+  /** SHA-256 over HEAD, the tracked diff and every classified untracked path. */
   fingerprint: string;
   /** SHA-256 over HEAD and the tracked diff only. */
   tracked: string;
-  /** Untracked, non-ignored path to git blob ID. */
+  /** Untracked, non-ignored path to a deterministic path digest. */
   untracked: Map<string, string>;
   /** False when some untracked files could not be hashed. */
   complete: boolean;
+  /** Actionable descriptions of paths that could not be classified or hashed. */
+  errors: string[];
 }
 export function worktreeSnapshot(repo: string): Promise<WorktreeSnapshot>;
 export function worktreeChanged(before: WorktreeSnapshot, after: WorktreeSnapshot): boolean;

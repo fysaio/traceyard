@@ -15,7 +15,7 @@ traceyard guard                                 # rerun the test; exit 0 if stil
 traceyard receipt                               # Markdown you can paste into the PR
 ```
 
-Coding agents get the same commands as MCP tools with `traceyard mcp`. See [Coding agents](#coding-agents-mcp).
+Coding agents get the core evidence commands as MCP tools with `traceyard mcp`; the MCP server has its own seven-tool surface and does not expose every CLI command such as `receipt`. See [Coding agents](#coding-agents-mcp).
 
 Released use is `npx traceyard@0.1.1` (or `npx traceyard` when you intentionally want the current latest). From a checkout, after `npm ci` and with Node.js 22.12.0 or newer, use `node packages/cli/bin/traceyard.mjs` for development.
 
@@ -200,7 +200,8 @@ traceyard verify --json
 - `repro`, `check` and `verify` also return `evidenceEnvelope`, the versioned evidence contract in [`shared/contracts/evidence.ts`](../shared/contracts/evidence.ts). It keeps the execution `state` (`COMPLETED`, `FAILED`, `BLOCKED`, `STALE`, ...) separate from the `claim` made about it (`FOCUSED_PASS`, `FAILED`, `INCONCLUSIVE`, ...), and records the exact revision (`commit`, or a `worktreeFingerprint` for `check`), input, policy and environment fingerprints, one entry per rule in `checks`, the `limitations`, and `next`. The claim is always derived from the state and checks, never set by hand.
   - CLI evidence is always `source: "LOCAL_PROVISIONAL"` and `scope: "FOCUSED"`: one selected test on this machine. `FOCUSED_PASS` is not proof that the whole suite passes or that a change is safe to merge.
   - `verify` reaches `FOCUSED_PASS` only for a `FIXED` verdict. Its checks are `reproduces-before`, `passes-after`, `distinct-commits`, `no-new-skips` and `test-inputs-unchanged`, so an `INCONCLUSIVE` claim names the rule that failed.
-  - `check` fingerprints the working tree before and after the run. If a tracked file, or an untracked file that existed before, changes while the test runs, the state is `STALE`, the claim is `INCONCLUSIVE` and the verdict is `INCONCLUSIVE` (exit code 2). New untracked files, such as caches a test runner writes, don't count.
+  - `check` fingerprints the working tree before and after the run. Tracked files and non-ignored untracked regular files are hashed directly; symlinks are hashed by target text without following them, so generated dependency links such as `node_modules` do not crash fingerprinting and relevant link-target changes remain visible. If a tracked file, or an untracked file that existed before, changes while the test runs, the state is `STALE`, the claim is `INCONCLUSIVE` and the verdict is `INCONCLUSIVE` (exit code 2). New untracked files, such as caches a test runner writes, don't count. If a path disappears, races, exceeds the untracked-path limit, or has an unsupported type, the snapshot is incomplete, records an actionable error, and `check` is also `INCONCLUSIVE` (exit code 2); it never silently omits that failure.
+  - A passing local test is still only `FOCUSED_PASS`: fingerprint completeness protects the integrity of the selected run, but it is not an independent behavioral oracle and does not establish semantic correctness or detect every hardcoded/deceptive implementation. Use an independent behavioral verifier or hidden tests when that claim is required.
   - Receipts store the envelope inside their digest, which catches accidental edits but is not a signature. `guard` reruns the test and also treats a `FIXED` receipt whose envelope doesn't claim `FOCUSED_PASS` for the same fix commit as `NEEDS_REVIEW`. Receipts written before the envelope existed are still accepted.
 - `dependencies` says how packages were made available:
   - `existing`: already installed.
@@ -227,7 +228,7 @@ Installed dependencies are cached per user, outside the repository: `~/.cache/tr
 
 ## Coding agents (MCP)
 
-`traceyard mcp` serves local tools over stdio to any MCP client. They run on your machine with no account. Hosted MCP is a different server with three tools (`investigate`, `inspect`, and `verify`) and requires OAuth plus project authorization; see [Connect a coding agent](MCP.md). The local tools return a bounded result envelope; they are not interchangeable with the hosted tool schemas.
+`traceyard mcp` serves seven local tools over stdio to any MCP client: `discover`, `reproduce`, `check`, `verify`, `guard`, `explain`, and `inspect`. They run on your machine with no account. Hosted MCP is a different server with three tools (`investigate`, `inspect`, and `verify`) and requires OAuth plus project authorization; see [Connect a coding agent](MCP.md). The local tools return a bounded result envelope; they are not interchangeable with the hosted tool schemas.
 
 | Tool        | Same as             | Use                                                                                     |
 | ----------- | ------------------- | --------------------------------------------------------------------------------------- |

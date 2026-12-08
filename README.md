@@ -2,7 +2,7 @@
 
 Evidence-bound engineering verification infrastructure for coding agents.
 
-TraceYard helps an agent understand what a repository supports, plan bounded checks, reproduce failures, inspect evidence, and verify changes before merge. Its first proven workflow is rerunning a failing test at its original commit and checking the same test against a fix; that workflow is the starting point, not the limit of the product.
+Today, TraceYard provides repository capability discovery, focused failure reproduction, evidence inspection, and repair verification through its account-free local CLI/MCP and its separately authorized hosted workflows. Its first proven workflow is rerunning a failing test at its original commit and checking the same test against a fix. Bounded planning and broader change-impact context remain product direction rather than claims that every planned workflow is already shipped.
 
 When an engineering change is consequential, the relevant assertion, checkout SHA, affected surfaces, and rerun often end up in different places. TraceYard keeps repository context and verification evidence together so you and your coding agent can review what was checked, what remains uncertain, and whether the evidence applies to the proposed change.
 

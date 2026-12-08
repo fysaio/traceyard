@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
-import { realpath } from "node:fs/promises";
-import { posix } from "node:path";
+import { createHash } from "node:crypto";
+import { lstat, readFile, readlink, readdir, realpath } from "node:fs/promises";
+import { join, posix, relative } from "node:path";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
@@ -93,15 +94,65 @@ const gitBuffer = (repo, args) =>
     encoding: "buffer",
   }).then(({ stdout }) => stdout);
 
+const digest = (kind, value) =>
+  createHash("sha256").update(kind + "\0").update(value).digest("hex");
+
+async function hashUntrackedPath(repo, path) {
+  const absolute = join(repo, path);
+  const stat = await lstat(absolute);
+  if (stat.isSymbolicLink()) return `symlink:${digest("target", await readlink(absolute))}`;
+  if (stat.isFile()) {
+    const content = await readFile(absolute);
+    return `file:${stat.mode & 0o777}:${digest("content", content)}`;
+  }
+  throw new Error(`unsupported file type (mode ${stat.mode.toString(8)})`);
+}
+
+async function untrackedSpecialFiles(repo) {
+  const found = [];
+  const walk = async (directory) => {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const absolute = join(directory, entry.name);
+      if (entry.name === ".git" && directory === repo) continue;
+      const stat = await lstat(absolute);
+      if (stat.isDirectory()) {
+        const path = relative(repo, absolute).split("\\").join("/");
+        const ignored = await git(repo, ["check-ignore", "--quiet", "--", path]).then(
+          () => true,
+          () => false,
+        );
+        if (ignored) continue;
+        await walk(absolute);
+        continue;
+      }
+      if (stat.isFile() || stat.isSymbolicLink()) continue;
+      const path = relative(repo, absolute).split("\\").join("/");
+      const ignored = await git(repo, ["check-ignore", "--quiet", "--", path]).then(
+        () => true,
+        () => false,
+      );
+      if (ignored) continue;
+      const tracked = await git(repo, ["ls-files", "--error-unmatch", "--", path]).then(
+        () => true,
+        () => false,
+      );
+      if (!tracked) found.push(`${path}: unsupported file type (mode ${stat.mode.toString(8)})`);
+    }
+  };
+  await walk(repo);
+  return found;
+}
+
 /**
  * Snapshot of the working tree a `check` runs against: HEAD, the diff of
- * tracked files against HEAD (staged and unstaged), and the blob IDs of
- * untracked files that aren't ignored. The same tree always gives the same
- * fingerprint, and any edit to a tracked or untracked file changes it.
- * `complete` is false when some untracked files could not be hashed.
+ * tracked files against HEAD (staged and unstaged), and non-ignored untracked
+ * paths. Regular files are hashed without Git path-list parsing, and symlinks
+ * are represented by their target text without following them. The same tree
+ * always gives the same fingerprint, and any edit to a tracked or untracked
+ * file changes it. `complete` is false when a path cannot be classified or
+ * hashed; `errors` keeps those failures actionable instead of hiding them.
  */
 export async function worktreeSnapshot(repo) {
-  const { createHash } = await import("node:crypto");
   const head = (await resolveCommit(repo, "HEAD")) ?? "unborn";
   const diff = await gitBuffer(repo, [
     "diff",
@@ -121,28 +172,26 @@ export async function worktreeSnapshot(repo) {
     await gitBuffer(repo, ["ls-files", "--others", "--exclude-standard", "-z"])
   ).toString("utf8");
   const names = listed.split("\0").filter(Boolean).sort();
-  // hash-object reads one path per line, so a name with a newline can't be hashed.
-  const hashed = names.filter((path) => !path.includes("\n")).slice(0, MAX_UNTRACKED);
   const untracked = new Map();
-  if (hashed.length) {
-    const ids = await new Promise((done, fail) => {
-      const child = execFile(
-        "git",
-        ["hash-object", "--no-filters", "--stdin-paths"],
-        { cwd: repo, timeout: 60000, maxBuffer: 8 * 1024 * 1024 },
-        (error, stdout) => (error ? fail(error) : done(stdout.trim().split("\n"))),
-      );
-      child.stdin.end(hashed.join("\n") + "\n");
-    });
-    hashed.forEach((path, index) => untracked.set(path, ids[index] ?? ""));
-  }
+  const errors = [];
+  const hashed = names.slice(0, MAX_UNTRACKED);
+  for (const path of hashed)
+    try {
+      untracked.set(path, await hashUntrackedPath(repo, path));
+    } catch (error) {
+      errors.push(`${path}: ${error.message}`);
+    }
+  if (names.length > MAX_UNTRACKED)
+    errors.push(`untracked path limit exceeded: ${names.length} paths, maximum ${MAX_UNTRACKED}`);
+  errors.push(...(await untrackedSpecialFiles(repo)));
   const hash = createHash("sha256").update("tracked\0" + tracked + "\0untracked\0" + names.length);
   for (const [path, id] of untracked) hash.update("\0" + path + "\0" + id);
   return {
     fingerprint: hash.digest("hex"),
     tracked,
     untracked,
-    complete: hashed.length === names.length,
+    complete: errors.length === 0 && hashed.length === names.length,
+    errors,
   };
 }
 

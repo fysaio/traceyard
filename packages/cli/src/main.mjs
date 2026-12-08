@@ -774,6 +774,8 @@ async function check(ctx) {
   const after = await worktreeSnapshot(ctx.root);
   const verdict = checkVerdict(run, test.path);
   const stale = worktreeChanged(before, after);
+  const fingerprintComplete = before.complete && after.complete;
+  const fingerprintErrors = [...(before.errors ?? []), ...(after.errors ?? [])];
   const selected = { path: test.path, case: test.case };
   const evidenceEnvelope = singleRunEnvelope({
     command: "check",
@@ -784,9 +786,14 @@ async function check(ctx) {
     worktree: {
       fingerprint: before.fingerprint,
       stale,
-      complete: before.complete && after.complete,
+      complete: fingerprintComplete,
+      errors: fingerprintErrors,
     },
-    next: stale ? "Stop editing files, then rerun `traceyard check`." : verdict.next,
+    next: stale
+      ? "Stop editing files, then rerun `traceyard check`."
+      : !fingerprintComplete
+        ? "Resolve the working-tree fingerprint errors, then rerun `traceyard check`."
+        : verdict.next,
     startedAt: ctx.startedAt,
     completedAt: new Date().toISOString(),
   });
@@ -797,7 +804,13 @@ async function check(ctx) {
           summary: `Files changed while ${test.path} ran, so the result may not match your working tree.`,
           next: "Stop editing files, then rerun `traceyard check`.",
         }
-      : verdict),
+      : !fingerprintComplete
+        ? {
+            verdict: "INCONCLUSIVE",
+            summary: `The working-tree fingerprint is incomplete, so the ${test.path} result cannot be trusted.`,
+            next: "Resolve the working-tree fingerprint errors, then rerun `traceyard check`.",
+          }
+        : verdict),
     test: selected,
     runs: [publicRun("check", run, ctx.values, ctx.root)],
     evidenceEnvelope,
