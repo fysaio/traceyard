@@ -606,6 +606,11 @@ describe("explicit commit selection", () => {
     );
 
     const attempt = (await getInvestigation(env.DB, a.userId, a.projectId, inv.id)).attempts![0]!;
+    const plan = JSON.parse(
+      (await env.DB.prepare("SELECT plan_json FROM investigation_attempts WHERE id=?")
+        .bind(attempt.id)
+        .first<{ plan_json: string }>())!.plan_json,
+    ) as { runnerSettingsFingerprint: string };
     await env.DB.prepare(
       "UPDATE repository_check_requests SET runner_id='authorized-runner' WHERE id=?",
     )
@@ -631,6 +636,7 @@ describe("explicit commit selection", () => {
       counts: { passed: 1, failed: 0, skipped: 0 },
       failures: [],
       message: "One test passed",
+      runnerConfig: plan.runnerSettingsFingerprint,
       durationMs: 150,
       exitCode: 0,
       truncated: false,

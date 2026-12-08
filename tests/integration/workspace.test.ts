@@ -301,6 +301,21 @@ describe("connected project experience", () => {
       testResults: [outcome],
     };
     expect((await call(a, "/api/v1/repository-runs", "POST", report, a.token)).status).toBe(200);
+    expect((await call(a, "/api/v1/repository-runs", "POST", report, a.token)).status).toBe(200);
+    expect(
+      (
+        await call(
+          a,
+          "/api/v1/repository-runs",
+          "POST",
+          {
+            ...report,
+            testResults: [{ ...outcome, traceId: "f".repeat(32) }],
+          },
+          a.token,
+        )
+      ).status,
+    ).toBe(409);
     const stored = await env.DB.prepare(
       "SELECT result_json FROM repository_test_results WHERE project_id=? AND check_id='local-result'",
     )

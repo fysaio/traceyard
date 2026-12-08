@@ -59,7 +59,7 @@ async function readJson(path) {
   }
 }
 
-export async function discoverRepository(root) {
+export async function discoverRepository(root, options = {}) {
   const directory = resolve(root);
   const manifestPaths = await filesUnder(directory, (p) => /(?:^|\/)package\.json$/.test(p));
   const manifests = [];
@@ -70,10 +70,10 @@ export async function discoverRepository(root) {
   const packageByDirectory = new Map(
     manifests.map(({ path, manifest }) => [toRelative(directory, resolve(path, "..")), manifest]),
   );
-  const index = await (async () => {
+  const index = options.index ?? (await (async () => {
     const { indexRepository } = await import("./repository-index.mjs");
     return indexRepository(directory);
-  })();
+  })());
   const manager = await detectPackageManager(directory);
   const managerName = ["npm", "pnpm", "yarn", "bun"].includes(manager.name)
     ? manager.name

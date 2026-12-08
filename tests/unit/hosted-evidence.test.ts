@@ -20,6 +20,7 @@ const report = (overrides: Partial<InvestigationReport> = {}): InvestigationRepo
   counts: { passed: 0, failed: 1, skipped: 0 },
   failures: [{ file: "sum.test.ts", name: "adds", message: "Expected 3" }],
   message: "One failed",
+  runnerConfig: "d".repeat(64),
   durationMs: 10,
   exitCode: 1,
   truncated: false,
@@ -52,6 +53,9 @@ const facts = (overrides: Partial<VerificationFacts> = {}): VerificationFacts =>
   id: "ver_" + "c".repeat(32),
   repository: "fysaio/app",
   candidateCommit: B,
+  scope: "FOCUSED",
+  requiredCheckPolicy: null,
+  requiredPolicyStale: false,
   createdAt: "2026-11-25T07:59:00Z",
   verdict: "PASSED",
   summary: "Confirmed.",
@@ -60,6 +64,11 @@ const facts = (overrides: Partial<VerificationFacts> = {}): VerificationFacts =>
   baseline: report(),
   report: passing,
   candidateAttempt: attempt("SUCCEEDED"),
+  baselinePolicyFingerprint: "e".repeat(64),
+  candidatePolicyFingerprint: "e".repeat(64),
+  expectedPolicyFingerprint: "e".repeat(64),
+  baselineRunnerSettingsFingerprint: "f".repeat(64),
+  candidateRunnerSettingsFingerprint: "f".repeat(64),
   changedFiles: ["sum.ts"],
   changedTests: [],
   comparisonIncomplete: false,
@@ -220,6 +229,43 @@ describe("hosted verification evidence", () => {
       required: false,
     });
     expect(envelope.limitations.join(" ")).toMatch(/report-commit/);
+  });
+
+  it("does not reuse evidence when the runner environment changes", async () => {
+    const envelope = await verificationEnvelope(
+      facts({ report: { ...passing, nodeVersion: "v23.0.0" } }),
+    );
+    expect(envelope.claim).toBe("INCONCLUSIVE");
+    expect(envelope.checks).toContainEqual({
+      id: "known-unchanged-runner-environment",
+      status: "FAILED",
+      required: false,
+    });
+  });
+
+  it.each([
+    ["unknown", { baselineRunnerSettingsFingerprint: null }],
+    ["different", { candidateRunnerSettingsFingerprint: "a".repeat(64) }],
+  ])("does not reuse evidence with %s runner settings", async (_label, identity) => {
+    const envelope = await verificationEnvelope(facts(identity));
+    expect(envelope.claim).toBe("INCONCLUSIVE");
+    expect(envelope.checks).toContainEqual({
+      id: "same-runner-settings",
+      status: "FAILED",
+      required: false,
+    });
+  });
+
+  it("does not reuse evidence from a different execution policy", async () => {
+    const envelope = await verificationEnvelope(
+      facts({ candidatePolicyFingerprint: "f".repeat(64) }),
+    );
+    expect(envelope.claim).toBe("INCONCLUSIVE");
+    expect(envelope.checks).toContainEqual({
+      id: "same-execution-policy",
+      status: "FAILED",
+      required: false,
+    });
   });
 
   it("keeps an unmanaged network boundary explicitly unattested", async () => {

@@ -1,5 +1,7 @@
 # Repository connection and checks
 
+For a credential-free first contribution, use the [canonical contributor fixture](../examples/contributor-fixture/README.md). It creates a temporary npm/Vitest Git repository with a broken commit, a source-only repair, and exact local evidence; it does not replace hosted setup or release verification.
+
 ## Developer flow
 
 1. Sign in with GitHub and grant the Traceyard GitHub App access to selected repositories.

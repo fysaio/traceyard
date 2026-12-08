@@ -53,6 +53,28 @@ export const evidenceCheckSchema = z
   })
   .strict();
 
+const targetRefSchema = z
+  .string()
+  .regex(/^refs\/heads\/[A-Za-z0-9._/-]{1,240}$/)
+  .refine((value) => !value.includes(".."), "Invalid target branch ref.");
+
+/** A resolved repository ruleset snapshot used only for REQUIRED checks. */
+export const requiredCheckPolicyBindingSchema = z
+  .object({
+    source: z.literal("GITHUB_RULESET"),
+    rulesetId: z.number().int().positive(),
+    targetRef: targetRefSchema,
+    candidateCommit: z.string().regex(/^[a-f0-9]{40}$/),
+    configurationFingerprint: fingerprint,
+    expectedCheckIds: z
+      .array(z.string().min(1).max(240))
+      .min(1)
+      .max(1000)
+      .refine((ids) => new Set(ids).size === ids.length, "Expected check IDs must be unique."),
+  })
+  .strict();
+export type RequiredCheckPolicyBinding = z.infer<typeof requiredCheckPolicyBindingSchema>;
+
 export const evidenceEnvelopeSchema = z
   .object({
     schemaVersion: z.literal(1),
@@ -76,11 +98,14 @@ export const evidenceEnvelopeSchema = z
         environmentFingerprint: fingerprint,
       })
       .strict(),
+    requiredCheckPolicy: requiredCheckPolicyBindingSchema.optional(),
     checks: z.array(evidenceCheckSchema).max(1000),
     limitations: z.array(z.string().min(1).max(500)).max(100),
     /** The next step for a person or agent. Optional so older envelopes still parse. */
     next: z.string().min(1).max(500).optional(),
-    startedAt: z.string().datetime({ offset: true }),
+    // A runner report does not establish when execution actually started.
+    // Keep this nullable rather than deriving it from an untrusted duration.
+    startedAt: z.string().datetime({ offset: true }).nullable(),
     completedAt: z.string().datetime({ offset: true }).nullable(),
   })
   .strict()
@@ -102,10 +127,31 @@ export const evidenceEnvelopeSchema = z
     }
     if (evidence.claim === "REQUIRED_PASS") {
       if (evidence.state !== "COMPLETED") add("A required pass requires completed evidence.");
-      if (evidence.scope !== "REQUIRED" && evidence.scope !== "FULL")
-        add("A required pass needs REQUIRED or FULL scope.");
+      if (evidence.scope !== "REQUIRED")
+        add("A required-check pass needs REQUIRED scope; FULL has a separate unsupported policy.");
+      if (!evidence.requiredCheckPolicy)
+        add("A required pass needs a resolved repository ruleset policy.", ["requiredCheckPolicy"]);
+      if (
+        evidence.requiredCheckPolicy &&
+        evidence.revision.commit !== evidence.requiredCheckPolicy.candidateCommit
+      )
+        add("The ruleset binding must identify the exact evidence commit.", [
+          "requiredCheckPolicy",
+          "candidateCommit",
+        ]);
       if (evidence.checks.length === 0)
         add("A required pass requires at least one executed check.");
+      const expected = evidence.requiredCheckPolicy?.expectedCheckIds ?? [];
+      const represented = evidence.checks
+        .filter((check) => check.required)
+        .map((check) => check.id);
+      if (
+        expected.length === 0 ||
+        represented.length !== expected.length ||
+        new Set(represented).size !== represented.length ||
+        [...represented].sort().some((id, index) => id !== [...expected].sort()[index])
+      )
+        add("A required pass must represent exactly every check in the bound ruleset.", ["checks"]);
       if (evidence.checks.some((check) => check.required && check.status !== "PASSED"))
         add("A required pass cannot omit or fail a required check.");
     }
@@ -164,6 +210,8 @@ export function deriveEvidenceOutcome(input: {
   state: EvidenceState;
   scope: EvidenceScope;
   checks: Array<z.infer<typeof evidenceCheckSchema>>;
+  commit?: string | null;
+  requiredCheckPolicy?: RequiredCheckPolicyBinding | null;
 }): EvidenceOutcome {
   if (["PLANNED", "QUEUED", "RUNNING"].includes(input.state))
     return { state: input.state, claim: "NOT_RUN" };
@@ -173,8 +221,23 @@ export function deriveEvidenceOutcome(input: {
   if (input.checks.length === 0 || input.checks.some((check) => check.status !== "PASSED"))
     return { state: "COMPLETED", claim: "INCONCLUSIVE" };
   if (input.scope === "AFFECTED") return { state: "COMPLETED", claim: "INCONCLUSIVE" };
+  if (input.scope === "FULL") return { state: "COMPLETED", claim: "INCONCLUSIVE" };
+  if (input.scope === "REQUIRED") {
+    const policy = input.requiredCheckPolicy;
+    const represented = input.checks.filter((check) => check.required).map((check) => check.id);
+    if (
+      !policy ||
+      !input.commit ||
+      policy.candidateCommit !== input.commit ||
+      represented.length !== policy.expectedCheckIds.length ||
+      new Set(represented).size !== represented.length ||
+      [...represented].sort().some((id, index) => id !== [...policy.expectedCheckIds].sort()[index])
+    )
+      return { state: "COMPLETED", claim: "INCONCLUSIVE" };
+    return { state: "COMPLETED", claim: "REQUIRED_PASS" };
+  }
   return {
     state: "COMPLETED",
-    claim: input.scope === "FOCUSED" ? "FOCUSED_PASS" : "REQUIRED_PASS",
+    claim: "FOCUSED_PASS",
   };
 }

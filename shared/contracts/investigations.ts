@@ -103,6 +103,7 @@ export interface Investigation {
     | "coverage"
     | "output"
     | "flakeRuns"
+    | "evidence"
   >;
   verifications?: {
     id: string;

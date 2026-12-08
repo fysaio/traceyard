@@ -35,18 +35,30 @@ import {
   verifyVerdict,
 } from "./verdicts.mjs";
 import { VERSION } from "./version.mjs";
+import { formatSetupResult, setupTraceyard } from "./setup.mjs";
 import { discoverRepository } from "../../core/src/capabilities.mjs";
+import {
+  appendWorkflowExecution,
+  createWorkflowPlan,
+  latestWorkflow,
+  refreshWorkflow,
+  workflowPage,
+  workflowReferenceIsValid,
+} from "./workflow.mjs";
 
 const HELP = `traceyard ${VERSION}: prove a failing test is fixed, on your machine.
 
 Usage:
+  traceyard setup [--agent <name|auto|all>]                    Add TraceYard guidance to personal agent instructions
   traceyard discover                                      Describe repository capabilities without executing code
+  traceyard plan [--base <sha>]                            Persist a bounded change-aware plan for the current tree
+  traceyard run [check-id] [--plan <workflow-id>]          Run one supported test from the current plan
   traceyard repro [test] [--at <sha> | --from <actions-url>]   Rerun the failing test at the exact commit
   traceyard check [test]                                       Run the test against your working tree
   traceyard verify [test] [--before <sha>] [--after <sha>]     Failed before, passes now, test untouched
   traceyard guard [receipt] [--before <sha>]                   Rerun the receipt's test; exit 0 if it is still fixed at HEAD
   traceyard explain [evidence] [--failure <n>]                 The failure, where it happened, and the source there
-  traceyard inspect [evidence] [--offset <n>] [--limit <n>]    Recent runs, or one run's full log in slices
+  traceyard inspect [evidence] [--offset <n>] [--limit <n>] [--surface-offset <n>]    Inspect logs or page workflow surfaces
   traceyard receipt [id]                                       Show the latest (or a given) receipt
   traceyard mcp                                                Serve these tools to coding agents over MCP (stdio)
 
@@ -59,6 +71,11 @@ Options:
   --fresh            Ignore cached results for the same commit and test
   --timeout <sec>    Time limit for one test run (default 180)
   --repo <dir>       Repository to use (default: current directory)
+  --base <sha>       Base commit for plan (defaults to the last commit or its parent)
+  --plan <id>        Select a persisted workflow plan for run or inspect
+  --surface-offset <n>  Page affected surfaces in workflow inspection
+  --surface-limit <n>   Number of affected surfaces to return (maximum 20)
+  --agent <name>     Setup target: claude, codex, antigravity, cursor, all, or auto
   -h, --help         Show this help
   -v, --version      Show the version
 
@@ -71,8 +88,12 @@ const options = {
   after: { type: "string" },
   case: { type: "string" },
   failure: { type: "string" },
+  base: { type: "string" },
+  plan: { type: "string" },
   offset: { type: "string" },
   limit: { type: "string" },
+  "surface-offset": { type: "string" },
+  "surface-limit": { type: "string" },
   json: { type: "boolean", default: false },
   log: { type: "boolean", default: false },
   fetch: { type: "boolean", default: false },
@@ -80,6 +101,7 @@ const options = {
   fresh: { type: "boolean", default: false },
   timeout: { type: "string" },
   repo: { type: "string" },
+  agent: { type: "string" },
   help: { type: "boolean", short: "h", default: false },
   version: { type: "boolean", short: "v", default: false },
 };
@@ -89,15 +111,17 @@ const defaults = { json: false, log: false, fetch: false, install: false, fresh:
 /** Flags that only make sense for some commands. Everything else applies everywhere. */
 const allowed = {
   discover: [],
+  plan: ["base"],
+  run: ["plan"],
   repro: ["at", "from", "case"],
   check: ["case"],
   verify: ["before", "after", "case"],
   guard: ["before"],
   explain: ["failure"],
-  inspect: ["offset", "limit"],
+  inspect: ["offset", "limit", "plan", "surfaceOffset", "surfaceLimit"],
   receipt: [],
 };
-const commandFlags = ["at", "from", "before", "after", "case", "failure", "offset", "limit"];
+const commandFlags = ["at", "from", "before", "after", "case", "failure", "offset", "limit", "surfaceOffset", "surfaceLimit", "base", "plan"];
 
 const MAX_FAILURES = 5;
 const MAX_MESSAGE = 600;
@@ -145,6 +169,19 @@ async function lastRepro(stateDir) {
   } catch {
     return null;
   }
+}
+
+async function lastWorkflowTest(stateDir) {
+  const workflow = await latestWorkflow(stateDir);
+  if (!workflow) return null;
+  const execution = [...workflow.executions]
+    .reverse()
+    .find((item) => item.phase === "run" && item.checkId);
+  if (!execution) return null;
+  const check = workflow.plan.selected.find((item) => item.id === execution.checkId);
+  return check?.invocation?.kind === "test-file"
+    ? { path: check.invocation.path, case: null, last: null }
+    : null;
 }
 
 function testArgument(value, cwd, root) {
@@ -215,6 +252,21 @@ function text(result) {
       `  Policy: ${result.profile.policy.status}; CI workflows: ${result.profile.ci.workflows.length}`,
     );
   }
+  if (result.workflow) {
+    const { workflowId, state, plan } = result.workflow;
+    lines.push(`  Workflow: ${workflowId} (${state})`);
+    if (plan) {
+      lines.push(
+        `  Plan: ${plan.planId}; ${plan.selectedCount} selected, ${plan.omittedCount} omitted; coverage ${plan.coverage.status}.`,
+      );
+      for (const check of plan.checks.slice(0, 8))
+        lines.push(`    ${check.decision.padEnd(8)} ${check.id}  ${check.target} — ${check.reason}`);
+      for (const surface of plan.affectedSurfaces)
+        lines.push(`    surface  ${surface.kind.padEnd(18)} ${surface.path}`);
+      if (plan.affectedSurfacePage.nextOffset !== null)
+        lines.push(`    More affected surfaces: traceyard inspect --plan ${workflowId} --surface-offset ${plan.affectedSurfacePage.nextOffset}`);
+    }
+  }
   for (const warning of result.warnings) lines.push(`  Note: ${warning}`);
   lines.push(`Next: ${result.next}`);
   return lines.join("\n");
@@ -231,7 +283,12 @@ export async function main(argv, io = defaultIo(), { env = process.env, fetcher 
   } catch (error) {
     return emit(usageResult(error.message, null), argv.includes("--json"), io);
   }
-  const { values, positionals } = parsed;
+  const { values: parsedValues, positionals } = parsed;
+  const values = {
+    ...parsedValues,
+    surfaceOffset: parsedValues["surface-offset"],
+    surfaceLimit: parsedValues["surface-limit"],
+  };
   if (values.version) {
     io.stdout(VERSION);
     return EXIT.OK;
@@ -241,6 +298,20 @@ export async function main(argv, io = defaultIo(), { env = process.env, fetcher 
     io.stdout(HELP);
     return command || values.help ? EXIT.OK : EXIT.USAGE;
   }
+  if (command === "setup") {
+    if (rest.length)
+      return emit(usageResult("traceyard setup takes no positional arguments.", "setup"), values.json, io);
+    const invalid = Object.entries(parsedValues).find(
+      ([key, value]) => !["json", "agent"].includes(key) && value !== false && value !== undefined,
+    )?.[0];
+    if (invalid)
+      return emit(usageResult(`--${invalid} doesn't apply to traceyard setup.`, "setup"), values.json, io);
+    const result = await setupTraceyard({ agent: values.agent ?? "auto", env });
+    io.stdout(values.json ? JSON.stringify(result) : formatSetupResult(result));
+    return result.exitCode;
+  }
+  if (values.agent !== undefined)
+    return emit(usageResult("--agent applies only to traceyard setup.", knownCommand(command)), values.json, io);
   if (command === "mcp") {
     if (rest.length) return emit(usageResult("traceyard mcp takes no arguments.", null), false, io);
     const { serveMcp } = await import("./mcp.mjs");
@@ -249,7 +320,7 @@ export async function main(argv, io = defaultIo(), { env = process.env, fetcher 
   }
   if (rest.length > 1)
     return emit(
-      usageResult("Pass one test file at a time.", knownCommand(command)),
+      usageResult("Pass one test path or check identifier at a time.", knownCommand(command)),
       values.json,
       io,
     );
@@ -289,7 +360,7 @@ export async function execute(
     const timeoutSeconds = values.timeout === undefined ? 180 : Number(values.timeout);
     if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > 3600)
       throw new UsageError("--timeout takes a whole number of seconds between 1 and 3600.");
-    for (const flag of ["offset", "limit", "failure"])
+    for (const flag of ["offset", "limit", "surfaceOffset", "surfaceLimit", "failure"])
       if (values[flag] !== undefined && !/^\d+$/.test(String(values[flag])))
         throw new UsageError(`--${flag} takes a whole number.`);
     const cwd = await realpath(resolve(values.repo ?? process.cwd())).catch(() =>
@@ -481,11 +552,197 @@ async function defaultTest(ctx) {
   const explicit = testArgument(ctx.testInput, ctx.cwd, ctx.root);
   const last = await lastRepro(ctx.stateDir);
   if (explicit) return { path: explicit, case: ctx.values.case ?? null, last };
+  if (last?.test) return { path: last.test, case: ctx.values.case ?? last.case ?? null, last };
+  const planned = await lastWorkflowTest(ctx.stateDir);
+  if (planned) return { path: planned.path, case: ctx.values.case ?? planned.case, last: null };
   if (!last?.test)
     throw new UsageError(
       "Pass the test file, or run `traceyard repro <test>` first so Traceyard remembers it.",
     );
   return { path: last.test, case: ctx.values.case ?? last.case ?? null, last };
+}
+
+async function workflowSelection(ctx) {
+  const pointer = ctx.values.plan
+    ? { workflowId: ctx.values.plan }
+    : await latestWorkflow(ctx.stateDir);
+  if (!pointer?.workflowId) return { workflow: null, state: "blocked", message: "No saved plan was found. Run `traceyard plan` first." };
+  if (!workflowReferenceIsValid(pointer.workflowId))
+    return { workflow: null, state: "blocked", message: "The workflow reference is invalid. Run `traceyard plan` to create a fresh plan." };
+  return refreshWorkflow({ root: ctx.root, stateDir: ctx.stateDir, workflowId: pointer.workflowId });
+}
+
+function workflowResult(workflow, options = {}) {
+  return workflow ? workflowPage(workflow, options) : null;
+}
+
+async function planChange(ctx) {
+  if (ctx.testInput) throw new UsageError("traceyard plan takes no positional arguments.");
+  const base = ctx.values.base
+    ? await commitArgument(ctx.root, ctx.values.base, "--base", ctx.values.fetch)
+    : undefined;
+  let result;
+  try {
+    result = await createWorkflowPlan({ root: ctx.root, stateDir: ctx.stateDir, base });
+  } catch (error) {
+    if (/500-path bound|No changed paths|at least one commit|repository root changed/i.test(error.message))
+      return {
+        verdict: "BLOCKED",
+        summary: error.message,
+        next: "Choose a supported base and bounded change set, then run `traceyard plan` again.",
+        test: null,
+        runs: [],
+        warnings: [],
+      };
+    throw error;
+  }
+  if (!result.workflow)
+    return {
+      verdict: result.state === "stale" ? "INCONCLUSIVE" : "BLOCKED",
+      summary: result.message,
+      next: "Stabilize the working tree or choose a base with explicit changed paths, then replan.",
+      test: null,
+      runs: [],
+      warnings: [],
+    };
+  const workflow = workflowResult(result.workflow);
+  const runnable = result.workflow.plan.selected.find(
+    (check) => check.kind === "test" && check.invocation.kind === "test-file" && check.invocation.runner && !check.prerequisites.length,
+  );
+  return {
+    verdict: "AVAILABLE",
+    summary: `Saved change-aware plan ${result.workflow.plan.planId}: ${result.workflow.plan.selected.length} selected and ${result.workflow.plan.omitted.length} omitted candidate checks.`,
+    next: runnable
+      ? `Run a supported selected check with traceyard run ${runnable.id}, or inspect the plan with traceyard inspect --plan ${result.workflow.workflowId}.`
+      : `Inspect the candidate checks and limitations with traceyard inspect --plan ${result.workflow.workflowId}; no runnable test-file check is available.`,
+    test: null,
+    runs: [],
+    workflow,
+    warnings: [...result.workflow.plan.coverage.warnings],
+  };
+}
+
+async function runPlannedCheck(ctx) {
+  const refreshed = await workflowSelection(ctx);
+  if (!refreshed.workflow)
+    return {
+      verdict: "BLOCKED",
+      summary: refreshed.message,
+      next: "Run `traceyard plan`, then select a check ID from that plan.",
+      test: null,
+      runs: [],
+      warnings: [],
+    };
+  const workflow = refreshed.workflow;
+  if (refreshed.state === "stale")
+    return {
+      verdict: "INCONCLUSIVE",
+      summary: refreshed.message ?? "This plan is stale and cannot be run.",
+      next: "Run `traceyard plan` to bind a new plan to the current inputs.",
+      test: null,
+      runs: [],
+      workflow: workflowResult(workflow),
+      warnings: [],
+    };
+  if (refreshed.state === "blocked")
+    return {
+      verdict: "BLOCKED",
+      summary: refreshed.message ?? "This workflow is blocked.",
+      next: "Inspect the plan and its prerequisites, then create a fresh plan if inputs change.",
+      test: null,
+      runs: [],
+      workflow: workflowResult(workflow),
+      warnings: [],
+    };
+  if (!workflow.identity.worktreeComplete)
+    return {
+      verdict: "BLOCKED",
+      summary: "The plan's working-tree fingerprint was incomplete, so Traceyard cannot bind a run to all local inputs.",
+      next: "Reduce the number of untracked files or otherwise make the worktree snapshot complete, then run `traceyard plan` again.",
+      test: null,
+      runs: [],
+      workflow: workflowResult(workflow),
+      warnings: ["No test was executed because local input identity could not be established."],
+    };
+  const candidates = workflow.plan.selected.filter(
+    (check) => check.kind === "test" && check.invocation.kind === "test-file" && check.invocation.runner,
+  );
+  let selected;
+  if (ctx.testInput) {
+    if (!/^check_[a-f0-9]{20}$/.test(ctx.testInput))
+      throw new UsageError("Pass a selected check ID such as check_<20 hex characters>.");
+    selected = workflow.plan.selected.find((check) => check.id === ctx.testInput);
+    if (!selected) throw new UsageError(`${ctx.testInput} is not a selected check in ${workflow.workflowId}.`);
+  } else if (candidates.length === 1) selected = candidates[0];
+  else if (candidates.length > 1)
+    throw new UsageError(`This plan has ${candidates.length} supported test checks; pass one check ID from the plan.`);
+  else {
+    return {
+      verdict: "BLOCKED",
+      summary: "The plan contains no selected test-file check with a supported local adapter. Package scripts are inspectable candidates but are not executed by this run command.",
+      next: `Inspect ${workflow.workflowId} and its prerequisites; no repository script was executed.`,
+      test: null,
+      runs: [],
+      workflow: workflowResult(workflow),
+      warnings: [],
+    };
+  }
+  if (selected.kind !== "test" || selected.invocation.kind !== "test-file" || !selected.invocation.runner)
+    return {
+      verdict: "BLOCKED",
+      summary: `${selected.id} is not a supported local test-file invocation.`,
+      next: "Select a test-file check with a supported runner; Traceyard will not execute arbitrary package scripts.",
+      test: null,
+      runs: [],
+      workflow: workflowResult(workflow),
+      warnings: selected.prerequisites,
+    };
+  if (selected.prerequisites.length)
+    return {
+      verdict: "BLOCKED",
+      summary: `${selected.id} has unmet or unconfirmed prerequisites.`,
+      next: "Resolve or independently confirm the listed prerequisites, then make a fresh plan.",
+      test: { path: selected.invocation.path, case: null },
+      runs: [],
+      workflow: workflowResult(workflow),
+      warnings: selected.prerequisites,
+    };
+  const testPath = selected.invocation.path;
+  const result = await check({ ...ctx, testInput: testPath, values: { ...ctx.values } });
+  await rememberEvidence(ctx.stateDir, result.runs ?? []);
+  const after = await refreshWorkflow({ root: ctx.root, stateDir: ctx.stateDir, workflowId: workflow.workflowId });
+  const run = result.runs?.[0];
+  const state = after.state === "stale"
+    ? "stale"
+    : result.verdict === "BLOCKED"
+      ? "blocked"
+      : run?.cached
+        ? "cached"
+        : "completed";
+  const updated = await appendWorkflowExecution(ctx.stateDir, workflow.workflowId, {
+    phase: "run",
+    checkId: selected.id,
+    evidenceId: run?.evidenceId ?? null,
+    verdict: result.verdict,
+    runStatus: run?.status ?? null,
+    state,
+    revision: {
+      commit: run?.commit ?? null,
+      worktreeFingerprint: result.evidenceEnvelope?.revision?.worktreeFingerprint ?? null,
+      provisional: true,
+      complete: workflow.identity.worktreeComplete,
+      inputFingerprint: workflow.identity.inputFingerprint,
+    },
+  });
+  return {
+    ...result,
+    summary: result.summary,
+    next: after.state === "stale"
+      ? "The plan or working tree changed during the run; inspect this evidence as stale and replan before another run."
+      : result.next,
+    workflow: workflowResult(updated ?? after.workflow),
+    warnings: [...(result.warnings ?? []), ...(after.state === "stale" ? [after.message] : [])],
+  };
 }
 
 async function discover(ctx) {
@@ -730,9 +987,36 @@ async function guard(ctx) {
       verdict = guardRecheckVerdict({ recheck: checked.verdict, test, baseline, head });
     }
   }
+  const savedWorkflow = await latestWorkflow(ctx.stateDir);
+  const guardEvidence = runs.find((run) => run.role === "candidate") ?? runs.at(-1);
+  const guardTest = found ? receiptTest(found.receipt) : null;
+  const guardCheck = savedWorkflow?.plan.selected.find(
+    (check) =>
+      check.kind === "test" &&
+      check.invocation.kind === "test-file" &&
+      guardTest &&
+      check.invocation.path === guardTest.path,
+  );
+  if (savedWorkflow && guardCheck && guardEvidence?.evidenceId) {
+    await appendWorkflowExecution(ctx.stateDir, savedWorkflow.workflowId, {
+      phase: "guard",
+      checkId: guardCheck.id,
+      evidenceId: guardEvidence.evidenceId,
+      verdict: verdict.verdict,
+      runStatus: guardEvidence.status,
+      state: "completed",
+      revision: {
+        commit: guardEvidence.commit,
+        worktreeFingerprint: savedWorkflow.identity.worktreeFingerprint,
+        provisional: true,
+        complete: savedWorkflow.identity.worktreeComplete,
+        inputFingerprint: savedWorkflow.identity.inputFingerprint,
+      },
+    });
+  }
   return {
     ...verdict,
-    test: found ? receiptTest(found.receipt) : null,
+    test: guardTest,
     runs,
     ...(changedTests ? { changedTests } : {}),
     ...(found
@@ -856,15 +1140,59 @@ async function explain(ctx) {
 
 /** Without an ID: recent runs and receipts. With one: that run's log, in bounded slices. */
 async function inspect(ctx) {
+  const workflowId = ctx.values.plan ?? (ctx.testInput?.startsWith("wf_") ? ctx.testInput : null);
+  if (workflowId) {
+    if (!workflowReferenceIsValid(workflowId))
+      return {
+        verdict: "BLOCKED",
+        summary: "That workflow reference is invalid. Workflow IDs use wf_ followed by 24 lowercase hexadecimal characters.",
+        next: "Run `traceyard plan` to create a valid persistent plan.",
+        test: null,
+        runs: [],
+        warnings: [],
+      };
+    const refreshed = await refreshWorkflow({ root: ctx.root, stateDir: ctx.stateDir, workflowId });
+    if (!refreshed.workflow)
+      return {
+        verdict: "BLOCKED",
+        summary: refreshed.message ?? "That workflow reference is invalid, missing, or expired from local retention.",
+        next: "Run `traceyard plan` to create a fresh workflow plan.",
+        test: null,
+        runs: [],
+        warnings: [],
+      };
+    return {
+      verdict: refreshed.state === "stale" ? "INCONCLUSIVE" : refreshed.state === "blocked" ? "BLOCKED" : "AVAILABLE",
+      summary: `Workflow ${workflowId} is ${refreshed.state}; ${refreshed.workflow.plan.selected.length} checks are selected and ${refreshed.workflow.plan.omitted.length} are omitted.`,
+      next: refreshed.state === "stale"
+        ? "Review the stale inputs and run `traceyard plan` to create a new plan."
+        : "Pass this workflow ID to `traceyard run`, or inspect an execution's evidence ID for its log.",
+      test: null,
+      runs: [],
+      workflow: workflowResult(refreshed.workflow, {
+        offset: Number(ctx.values.offset ?? 0),
+        limit: Number(ctx.values.limit ?? 8),
+        surfaceOffset: Number(ctx.values.surfaceOffset ?? 0),
+        surfaceLimit: Number(ctx.values.surfaceLimit ?? 20),
+      }),
+      warnings: refreshed.message ? [refreshed.message] : [...refreshed.workflow.plan.coverage.warnings],
+    };
+  }
   if (!ctx.testInput) {
     const runs = await listEvidence(ctx.stateDir, 8);
     const receipts = await listReceipts(ctx.stateDir, 5);
+    const saved = await latestWorkflow(ctx.stateDir);
+    const refreshed = saved
+      ? await refreshWorkflow({ root: ctx.root, stateDir: ctx.stateDir, workflowId: saved.workflowId })
+      : null;
     return {
-      verdict: "AVAILABLE",
-      summary: `${runs.length} recent run(s) and ${receipts.length} receipt(s) in .traceyard.`,
+      verdict: refreshed?.state === "stale" ? "INCONCLUSIVE" : "AVAILABLE",
+      summary: `${runs.length} recent run(s), ${receipts.length} receipt(s), and ${refreshed?.workflow ? `workflow ${refreshed.workflow.workflowId} (${refreshed.state})` : "no workflow plan"} in .traceyard.`,
       next: runs.length
         ? "Pass an evidence ID to read its log, or use `traceyard explain <id>`."
-        : "Run `traceyard repro <test>` first.",
+        : refreshed?.workflow
+          ? `Inspect the plan with traceyard inspect --plan ${refreshed.workflow.workflowId}.`
+          : "Run `traceyard repro <test>` or `traceyard plan` first.",
       test: null,
       runs: [],
       items: [
@@ -937,17 +1265,63 @@ async function rememberEvidence(stateDir, runs) {
     );
 }
 
-const remembering = (handler) => async (ctx) => {
+async function attachWorkflowEvidence(ctx, result, phase) {
+  if (!result.test?.path) return;
+  const saved = await latestWorkflow(ctx.stateDir);
+  if (!saved) return;
+  const check = saved.plan.selected.find(
+    (item) => item.kind === "test" && item.invocation.kind === "test-file" && item.invocation.path === result.test.path,
+  );
+  if (!check) return;
+  const refreshed = await refreshWorkflow({ root: ctx.root, stateDir: ctx.stateDir, workflowId: saved.workflowId });
+  const run = phase === "verify"
+    ? result.runs?.findLast((item) => item.role === "candidate")
+    : result.runs?.findLast((item) => item.evidenceId);
+  const state = refreshed.state === "stale"
+    ? "stale"
+    : result.verdict === "BLOCKED"
+      ? "blocked"
+      : run?.cached
+        ? "cached"
+        : "completed";
+  await appendWorkflowExecution(ctx.stateDir, saved.workflowId, {
+    phase,
+    checkId: check.id,
+    evidenceId: run?.evidenceId ?? null,
+    verdict: result.verdict,
+    runStatus: run?.status ?? null,
+    state,
+    revision: {
+      commit: run?.commit ?? null,
+      worktreeFingerprint: result.evidenceEnvelope?.revision?.worktreeFingerprint ?? null,
+      provisional: run?.commit == null,
+      inputFingerprint: saved.identity.inputFingerprint,
+      exactPlannedCommit: Boolean(
+        phase === "verify" &&
+          run?.commit === saved.identity.headCommit &&
+          saved.identity.worktreeClean &&
+          saved.identity.worktreeComplete &&
+          refreshed.state !== "stale" &&
+          refreshed.workflow?.identity.inputFingerprint === saved.identity.inputFingerprint,
+      ),
+    },
+  });
+}
+
+const remembering = (handler, phase) => async (ctx) => {
   const result = await handler(ctx);
   await rememberEvidence(ctx.stateDir, result.runs ?? []);
+  if (phase) await attachWorkflowEvidence(ctx, result, phase);
   return result;
 };
 
 const handlers = {
   discover,
-  repro: remembering(repro),
-  check: remembering(check),
-  verify: remembering(verify),
+  plan: planChange,
+  run: runPlannedCheck,
+  repro: remembering(repro, "repro"),
+  check: remembering(check, "check"),
+  verify: remembering(verify, "verify"),
   guard: remembering(guard),
   explain,
   inspect,

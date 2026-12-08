@@ -11,7 +11,9 @@ import {
   deriveEvidenceOutcome,
   evidenceEnvelopeSchema,
   type EvidenceEnvelope,
+  type EvidenceScope,
   type EvidenceState,
+  type RequiredCheckPolicyBinding,
 } from "../../shared/contracts/evidence";
 import type { InvestigationReport } from "../../shared/contracts/investigation-execution";
 import type { Verification, VerificationRun } from "../../shared/contracts/verification";
@@ -32,6 +34,9 @@ export interface VerificationFacts {
   id: string;
   repository: string | null;
   candidateCommit: string;
+  scope: EvidenceScope;
+  requiredCheckPolicy: RequiredCheckPolicyBinding | null;
+  requiredPolicyStale: boolean;
   createdAt: string;
   verdict: Verification["verdict"];
   summary: string;
@@ -40,6 +45,11 @@ export interface VerificationFacts {
   baseline: InvestigationReport | null;
   report: InvestigationReport | null;
   candidateAttempt: { status: string; created_at: string; updated_at: string } | null;
+  baselinePolicyFingerprint: string | null;
+  candidatePolicyFingerprint: string | null;
+  expectedPolicyFingerprint: string | null;
+  baselineRunnerSettingsFingerprint: string | null;
+  candidateRunnerSettingsFingerprint: string | null;
   changedFiles: string[];
   changedTests: string[];
   comparisonIncomplete: boolean;
@@ -76,6 +86,29 @@ export function verificationChecks(facts: VerificationFacts): Check[] {
     candidateRun.testCase === baselineRun.testCase &&
     candidateRun.commit === facts.candidateCommit;
   const reportMatchesCandidate = !!report && report.commit === facts.candidateCommit;
+  const policyMatches =
+    !!facts.baselinePolicyFingerprint &&
+    !!facts.candidatePolicyFingerprint &&
+    !!facts.expectedPolicyFingerprint &&
+    facts.baselinePolicyFingerprint === facts.candidatePolicyFingerprint &&
+    facts.candidatePolicyFingerprint === facts.expectedPolicyFingerprint;
+  const runnerSettingsMatch =
+    !!facts.baselineRunnerSettingsFingerprint &&
+    !!facts.candidateRunnerSettingsFingerprint &&
+    facts.baselineRunnerSettingsFingerprint === facts.candidateRunnerSettingsFingerprint;
+  const environmentKnown =
+    !!baseline?.runnerConfig &&
+    !!report?.runnerConfig &&
+    !!baseline?.nodeVersion &&
+    !!report?.nodeVersion &&
+    !!baseline?.command.script &&
+    !!report?.command.script;
+  const environmentMatches =
+    environmentKnown &&
+    baseline!.runnerConfig === report!.runnerConfig &&
+    baseline!.nodeVersion === report!.nodeVersion &&
+    baseline!.command.directory === report!.command.directory &&
+    baseline!.command.script === report!.command.script;
   let passesAfter: Status = "NOT_RUN";
   if (blocked) passesAfter = "BLOCKED";
   else if (ran)
@@ -91,6 +124,13 @@ export function verificationChecks(facts: VerificationFacts): Check[] {
     { id: "same-test-and-commit", status: after(sameTest), required: false },
     { id: "report-commit", status: after(reportMatchesCandidate), required: false },
     { id: `passes-after:${label}`, status: passesAfter, required: false },
+    { id: "same-execution-policy", status: pass(policyMatches), required: false },
+    { id: "same-runner-settings", status: pass(runnerSettingsMatch), required: false },
+    {
+      id: "known-unchanged-runner-environment",
+      status: pass(environmentMatches),
+      required: false,
+    },
     {
       id: "no-new-skips",
       status: after((report?.counts.skipped ?? 0) <= (baseline?.counts.skipped ?? 0)),
@@ -107,6 +147,7 @@ export function verificationChecks(facts: VerificationFacts): Check[] {
 }
 
 function stateFor(facts: VerificationFacts): EvidenceState {
+  if (facts.requiredPolicyStale) return "STALE";
   switch (facts.verdict) {
     case "PENDING":
       return facts.candidateAttempt?.status === "RUNNING" ? "RUNNING" : "QUEUED";
@@ -121,7 +162,13 @@ function stateFor(facts: VerificationFacts): EvidenceState {
 
 export async function verificationEnvelope(facts: VerificationFacts): Promise<EvidenceEnvelope> {
   const checks = verificationChecks(facts);
-  const outcome = deriveEvidenceOutcome({ state: stateFor(facts), scope: "FOCUSED", checks });
+  const outcome = deriveEvidenceOutcome({
+    state: stateFor(facts),
+    scope: facts.scope,
+    checks,
+    commit: facts.candidateCommit,
+    requiredCheckPolicy: facts.requiredCheckPolicy,
+  });
   // The verdict is the authority for a pass: the checks may only narrow it.
   const disagrees = outcome.claim === "FOCUSED_PASS" && facts.verdict !== "PASSED";
   if (disagrees) outcome.claim = "INCONCLUSIVE";
@@ -134,6 +181,29 @@ export async function verificationEnvelope(facts: VerificationFacts): Promise<Ev
     `Covers only ${test ? test.path + (test.case ? "::" + test.case : "") : "the recorded test"}; it says nothing about other tests or whether the change is safe to merge.`,
     ...facts.limitations,
   ];
+  if (facts.scope === "FULL")
+    limitations.push(
+      "FULL verification is unsupported until a separate repository-owned full-suite policy is declared and resolved.",
+    );
+  if (facts.scope === "REQUIRED") {
+    if (!facts.requiredCheckPolicy)
+      limitations.push(
+        "The repository required-check ruleset could not be resolved; no REQUIRED_PASS is available.",
+      );
+    else {
+      const represented = new Set(
+        checks.filter((check) => check.required).map((check) => check.id),
+      );
+      const absent = facts.requiredCheckPolicy.expectedCheckIds.filter(
+        (id) => !represented.has(id),
+      );
+      if (absent.length) limitations.push(`Required contexts not collected: ${absent.join(", ")}.`);
+    }
+  }
+  if (facts.requiredPolicyStale)
+    limitations.push(
+      "The required-check ruleset changed or could not be resolved; this evidence is stale.",
+    );
   const failed = checks.filter((check) => check.status !== "PASSED" && check.status !== "NOT_RUN");
   if (outcome.state === "COMPLETED" && outcome.claim === "INCONCLUSIVE" && failed.length)
     limitations.push(`Not established: ${failed.map((check) => check.id).join(", ")}.`);
@@ -149,7 +219,7 @@ export async function verificationEnvelope(facts: VerificationFacts): Promise<Ev
     requestId: facts.report?.requestId ?? facts.id,
     repositoryId: facts.repository ? "github:" + facts.repository : "verification:" + facts.id,
     source: "HOSTED_UNATTESTED" as const,
-    scope: "FOCUSED" as const,
+    scope: facts.scope,
     state: outcome.state,
     claim: outcome.claim,
     revision: {
@@ -161,21 +231,35 @@ export async function verificationEnvelope(facts: VerificationFacts): Promise<Ev
         baseline: facts.baselineRun?.commit ?? null,
         candidate: facts.candidateCommit,
         changedFiles: [...facts.changedFiles].sort(),
+        baselinePolicy: facts.baselinePolicyFingerprint,
+        candidatePolicy: facts.candidatePolicyFingerprint,
+        expectedPolicy: facts.expectedPolicyFingerprint,
+        requiredCheckPolicy: facts.requiredCheckPolicy,
+        baselineRunnerSettings: facts.baselineRunnerSettingsFingerprint,
+        candidateRunnerSettings: facts.candidateRunnerSettingsFingerprint,
       }),
       policyFingerprint: await fingerprint({ policy: "traceyard-hosted-verification", version: 1 }),
       environmentFingerprint: await fingerprint({
         baseline: facts.baseline
-          ? { node: facts.baseline.nodeVersion, script: facts.baseline.command.script }
+          ? {
+              node: facts.baseline.nodeVersion,
+              script: facts.baseline.command.script,
+              directory: facts.baseline.command.directory,
+              runnerConfig: facts.baseline.runnerConfig ?? null,
+            }
           : null,
         candidate: facts.report
           ? {
               node: facts.report.nodeVersion,
               script: facts.report.command.script,
+              directory: facts.report.command.directory,
+              runnerConfig: facts.report.runnerConfig ?? null,
               replay: facts.report.replay?.isolation ?? null,
             }
           : null,
       }),
     },
+    ...(facts.requiredCheckPolicy ? { requiredCheckPolicy: facts.requiredCheckPolicy } : {}),
     checks,
     limitations: [...new Set(limitations)].slice(0, 100).map((item) => item.slice(0, 500)),
     next: NEXT[facts.verdict],

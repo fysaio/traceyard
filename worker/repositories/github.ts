@@ -1,6 +1,11 @@
 import { nowIso } from "../lib/time";
-import { base64UrlEncode } from "../lib/crypto";
+import { base64UrlEncode, sha256Hex } from "../lib/crypto";
 import { badRequest, serviceUnavailable } from "../api/errors";
+import { canonicalJson, type RequiredCheckPolicyBinding } from "../../shared/contracts/evidence";
+import type { z } from "zod";
+import type { requiredCheckPolicyReferenceSchema } from "../../shared/contracts/verification";
+
+type RequiredCheckPolicyReference = z.infer<typeof requiredCheckPolicyReferenceSchema>;
 declare global {
   interface Env {
     GITHUB_APP_ID?: string;
@@ -107,6 +112,118 @@ export async function githubRequest<T>(
   const token = await installationAccessToken(env, installationId, fetcher);
   return requestWithToken<T>(token, path, init, fetcher);
 }
+
+/** Resolve a request's repository-owned check policy through GitHub's active branch rules. */
+export async function resolveRequiredCheckPolicy(
+  env: Env,
+  installationId: number,
+  repository: string,
+  reference: RequiredCheckPolicyReference,
+  candidateCommit: string,
+  fetcher: typeof fetch = fetch,
+): Promise<RequiredCheckPolicyBinding> {
+  const branch = reference.targetRef.slice("refs/heads/".length);
+  const effectiveRules = await githubRequest<
+    {
+      type: string;
+      parameters?: {
+        required_status_checks?: { context: string; integration_id?: number | null }[];
+      };
+      ruleset_source_type?: string;
+      ruleset_source?: string;
+      ruleset_id?: number;
+    }[]
+  >(
+    env,
+    installationId,
+    `/repos/${repository}/rules/branches/${encodeURIComponent(branch)}?per_page=100`,
+    {},
+    fetcher,
+  );
+  if (!Array.isArray(effectiveRules) || effectiveRules.length >= 100)
+    throw badRequest(
+      "GITHUB_POLICY_UNRESOLVED",
+      "The active branch rules could not be resolved completely.",
+    );
+
+  const effectiveRequiredRules = effectiveRules.filter(
+    (rule) => rule.type === "required_status_checks",
+  );
+  const matchingRules = effectiveRequiredRules.filter(
+    (rule) =>
+      rule.ruleset_id === reference.rulesetId &&
+      rule.ruleset_source_type === "Repository" &&
+      rule.ruleset_source?.toLowerCase() === repository.toLowerCase(),
+  );
+  if (matchingRules.length !== 1 || effectiveRequiredRules.length !== 1)
+    throw badRequest(
+      "GITHUB_POLICY_UNRESOLVED",
+      "The referenced repository ruleset is not the unique active required-check policy for the target ref.",
+    );
+
+  const ruleset = await githubRequest<{
+    id: number;
+    name: string;
+    target: string;
+    source: string;
+    enforcement: string;
+    conditions: unknown;
+    rules: {
+      type: string;
+      parameters?: {
+        required_status_checks?: { context: string; integration_id?: number | null }[];
+      };
+    }[];
+  }>(env, installationId, `/repos/${repository}/rulesets/${reference.rulesetId}`, {}, fetcher);
+  if (
+    ruleset.id !== reference.rulesetId ||
+    ruleset.target !== "branch" ||
+    ruleset.enforcement !== "active" ||
+    ruleset.source.toLowerCase() !== repository.toLowerCase()
+  )
+    throw badRequest(
+      "GITHUB_POLICY_UNRESOLVED",
+      "The referenced ruleset is not an active repository branch ruleset.",
+    );
+
+  const configuredRules = ruleset.rules.filter((rule) => rule.type === "required_status_checks");
+  if (configuredRules.length !== 1)
+    throw badRequest(
+      "GITHUB_POLICY_UNRESOLVED",
+      "The ruleset does not declare one unambiguous required-check set.",
+    );
+  const configuredChecks = configuredRules[0]!.parameters?.required_status_checks ?? [];
+  const effectiveChecks = matchingRules[0]!.parameters?.required_status_checks ?? [];
+  const normalize = (checks: typeof configuredChecks) =>
+    checks
+      .map((check) => ({ context: check.context, integration_id: check.integration_id ?? null }))
+      .sort((a, b) => a.context.localeCompare(b.context));
+  if (
+    configuredChecks.length === 0 ||
+    new Set(configuredChecks.map((check) => check.context)).size !== configuredChecks.length ||
+    canonicalJson(normalize(configuredChecks)) !== canonicalJson(normalize(effectiveChecks))
+  )
+    throw badRequest(
+      "GITHUB_POLICY_UNRESOLVED",
+      "The ruleset's required checks do not match the active branch rules.",
+    );
+
+  return {
+    source: "GITHUB_RULESET",
+    rulesetId: reference.rulesetId,
+    targetRef: reference.targetRef,
+    candidateCommit,
+    configurationFingerprint: await sha256Hex(
+      canonicalJson({
+        targetRef: reference.targetRef,
+        ruleset,
+        effectiveRequiredRule: matchingRules[0],
+      }),
+    ),
+    expectedCheckIds: configuredChecks.map((check) => check.context).sort(),
+  };
+}
+
 async function requestWithToken<T>(
   token: string,
   path: string,

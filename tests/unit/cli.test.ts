@@ -566,6 +566,169 @@ describe("traceyard CLI on a local repository", () => {
   });
 });
 
+describe("persistent CLI workflow", () => {
+  async function workflowRepo() {
+    const repo = await mkdtemp(join(tmpdir(), "traceyard-workflow-"));
+    const api = pathToFileURL(resolve("node_modules/vitest/dist/index.js")).href;
+    await writeFile(
+      join(repo, "package.json"),
+      JSON.stringify({
+        type: "module",
+        scripts: { test: `node ${JSON.stringify(resolve("node_modules/vitest/vitest.mjs"))} run` },
+      }),
+    );
+    await writeFile(
+      join(repo, "package-lock.json"),
+      JSON.stringify({ lockfileVersion: 3, requires: true, packages: { "": {} } }),
+    );
+    await writeFile(
+      join(repo, "sum.test.js"),
+      `import {it,expect} from ${JSON.stringify(api)};import {sum} from './sum.js';it('adds numbers',()=>expect(sum(1,2)).toBe(3));`,
+    );
+    await writeFile(join(repo, "sum.js"), "export const sum=(a,b)=>a-b;");
+    await writeFile(join(repo, ".gitignore"), "node_modules/\n");
+    git(repo, "init", "-q");
+    git(repo, "add", ".");
+    git(repo, "commit", "-qm", "broken");
+    const broken = git(repo, "rev-parse", "HEAD");
+    await writeFile(join(repo, "sum.js"), "export const sum=(a,b)=>a+b;");
+    git(repo, "commit", "-qam", "fix");
+    return { repo, broken, fixed: git(repo, "rev-parse", "HEAD") };
+  }
+
+  it("persists a plan through run, inspect and exact-commit verify", async () => {
+    const { repo, broken, fixed } = await workflowRepo();
+    try {
+      expect(await cli(repo, ["discover"])).toMatchObject({ verdict: "AVAILABLE" });
+      expect(await cli(repo, ["repro", "sum.test.js", "--at", broken])).toMatchObject({
+        verdict: "REPRODUCED",
+      });
+      const planned = await cli(repo, ["plan", "--base", broken]);
+      expect(planned).toMatchObject({ command: "plan", verdict: "AVAILABLE" });
+      const workflowId = planned.workflow!.workflowId;
+      expect(planned.workflow!.revision).toMatchObject({ worktreeClean: true, worktreeComplete: true });
+      const surfacePage = await cli(repo, ["inspect", "--plan", workflowId, "--surface-limit", "1"]);
+      expect(surfacePage.workflow!.plan.affectedSurfacePage).toMatchObject({
+        offset: 0,
+        limit: 1,
+        total: surfacePage.workflow!.plan.affectedSurfaceCount,
+      });
+      if (surfacePage.workflow!.plan.affectedSurfacePage.nextOffset !== null) {
+        const nextSurfacePage = await cli(repo, [
+          "inspect",
+          "--plan",
+          workflowId,
+          "--surface-offset",
+          String(surfacePage.workflow!.plan.affectedSurfacePage.nextOffset),
+          "--surface-limit",
+          "1",
+        ]);
+        expect(nextSurfacePage.workflow!.plan.affectedSurfacePage.offset).toBe(1);
+        expect(nextSurfacePage.workflow!.plan.affectedSurfaces[0]!.path).not.toBe(
+          surfacePage.workflow!.plan.affectedSurfaces[0]!.path,
+        );
+      }
+      const selected = planned.workflow!.plan.checks.find(
+        (check) =>
+          check.decision === "selected" &&
+          check.kind === "test" &&
+          check.invocation.kind === "test-file" &&
+          Boolean(check.invocation.runner),
+      )!;
+      const ran = await cli(repo, ["run", selected.id, "--plan", workflowId]);
+      expect(ran).toMatchObject({ command: "run", verdict: "PASSED" });
+      expect(ran.workflow!.executions.at(-1)).toMatchObject({
+        phase: "run",
+        checkId: selected.id,
+        revision: { provisional: true, complete: true, commit: null },
+      });
+      const evidenceId = ran.runs[0]!.evidenceId!;
+      expect(await cli(repo, ["inspect", evidenceId])).toMatchObject({
+        verdict: "AVAILABLE",
+        evidence: { id: evidenceId },
+      });
+      const verified = await cli(repo, ["verify"]);
+      expect(verified).toMatchObject({ verdict: "FIXED", evidenceEnvelope: { revision: { commit: fixed } } });
+      const guarded = await cli(repo, ["guard"]);
+      expect(guarded).toMatchObject({ command: "guard", verdict: "FIXED" });
+      const inspected = await cli(repo, ["inspect", "--plan", workflowId]);
+      cliResultSchema.parse(inspected);
+      expect(inspected.workflow!.executions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            phase: "run",
+            revision: expect.objectContaining({ provisional: true }),
+          }),
+          expect.objectContaining({
+            phase: "verify",
+            revision: expect.objectContaining({
+              commit: fixed,
+              provisional: false,
+              exactPlannedCommit: true,
+            }),
+          }),
+          expect.objectContaining({
+            phase: "guard",
+            checkId: selected.id,
+            evidenceId: expect.any(String),
+            revision: expect.objectContaining({
+              commit: fixed,
+              inputFingerprint: expect.any(String),
+            }),
+          }),
+        ]),
+      );
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("does not label verification as exact planned evidence when the plan was made from a dirty tree", async () => {
+    const { repo, broken } = await workflowRepo();
+    try {
+      await writeFile(join(repo, "sum.js"), "export const sum=(a,b)=>a+b; // planned while dirty\n");
+      const planned = await cli(repo, ["plan", "--base", broken]);
+      expect(planned.workflow!.revision.worktreeClean).toBe(false);
+      git(repo, "add", "sum.js");
+      git(repo, "commit", "-qm", "commit planned tree");
+      const verified = await cli(repo, ["verify", "sum.test.js", "--before", broken]);
+      expect(verified.verdict).toBe("FIXED");
+      const inspected = await cli(repo, ["inspect", "--plan", planned.workflow!.workflowId]);
+      const execution = inspected.workflow!.executions.find((event) => event.phase === "verify");
+      expect(execution?.revision).toMatchObject({
+        inputFingerprint: planned.workflow!.revision.inputFingerprint,
+        exactPlannedCommit: false,
+      });
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("rejects stale plans and gives explicit errors for missing workflow references", async () => {
+    const { repo, broken } = await workflowRepo();
+    try {
+      const planned = await cli(repo, ["plan", "--base", broken]);
+      const workflowId = planned.workflow!.workflowId;
+      await writeFile(join(repo, "sum.js"), "export const sum=(a,b)=>a-b; // changed after planning\n");
+      const stale = await cli(repo, ["run", "--plan", workflowId]);
+      expect(stale).toMatchObject({
+        command: "run",
+        verdict: "INCONCLUSIVE",
+        workflow: { workflowId, state: "stale" },
+      });
+      expect(stale.runs).toHaveLength(0);
+      const missing = await cli(repo, ["inspect", "--plan", `wf_${"f".repeat(24)}`]);
+      expect(missing).toMatchObject({ verdict: "BLOCKED" });
+      expect(missing.summary).toMatch(/invalid, missing, or expired/);
+      await writeFile(join(repo, "sum.js"), "export const sum=(a,b)=>a+b;");
+      const refreshed = await cli(repo, ["plan", "--base", broken]);
+      expect(refreshed).toMatchObject({ verdict: "AVAILABLE", workflow: { workflowId, state: "planned" } });
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
 describe("dependencies at an exact commit", () => {
   it("links the clone's node_modules when the lockfile matches, and cleanup never deletes them", async () => {
     const repo = await mkdtemp(join(tmpdir(), "traceyard-cli-deps-"));

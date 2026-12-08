@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { repositoryPathSchema } from "./repository-index";
 import { recordingManifestSchema } from "./recordings";
+import { evidenceEnvelopeSchema } from "./evidence";
 export const pytestCaseSchema = z
   .string()
   .max(240)
@@ -19,6 +20,19 @@ export const investigationPlanSchema = z
     flakeCandidate: z
       .string()
       .regex(/^[a-f0-9]{40}$/)
+      .optional(),
+    /** Server-computed identity for the accepted execution policy and its immutable inputs. */
+    policyFingerprint: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
+    inputFingerprint: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
+    runnerSettingsFingerprint: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
       .optional(),
     replayRecording: z
       .object({ id: z.string().regex(/^rcd_[a-f0-9]{32}$/), manifest: recordingManifestSchema })
@@ -115,6 +129,7 @@ export const investigationReportSchema = z
       })
       .strict()
       .optional(),
+    evidence: evidenceEnvelopeSchema.optional(),
   })
   .strict()
   .superRefine((r, c) => {
