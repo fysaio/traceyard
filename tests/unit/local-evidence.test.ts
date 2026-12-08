@@ -369,7 +369,7 @@ describe("working-tree snapshots", () => {
   });
 
   it("preserves unusual names and safely fingerprints dangling links", async () => {
-    const name = "unusual\nname.test.js";
+    const name = process.platform === "win32" ? "unusual name.test.js" : "unusual\nname.test.js";
     await writeFile(join(repo, name), "test");
     await symlink("missing-target", join(repo, "dangling-link"));
     const snapshot = await worktreeSnapshot(repo);
@@ -379,6 +379,7 @@ describe("working-tree snapshots", () => {
   });
 
   it("reports unsupported untracked file types instead of crashing", async () => {
+    if (process.platform === "win32") return;
     const fifo = join(repo, "unsupported.fifo");
     execFileSync("mkfifo", [fifo]);
     try {

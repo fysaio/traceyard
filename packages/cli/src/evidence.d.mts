@@ -34,7 +34,7 @@ export function singleRunEnvelope(
   input: Common & {
     command: "repro" | "check";
     run: Run;
-    worktree?: { fingerprint: string; stale: boolean; complete: boolean } | null;
+    worktree?: { fingerprint: string; stale: boolean; complete: boolean; errors?: string[] } | null;
   },
 ): EvidenceEnvelope;
 export function verifyEnvelope(

@@ -82,6 +82,7 @@ const evidenceIdFor = (...runs) =>
  * Envelope for `repro` (a commit) or `check` (the working tree).
  * `worktree` is `{ fingerprint, stale, complete }` for check: if the tree
  * changed while the test ran, the result is STALE rather than a pass or a failure.
+ * @param {any} options
  */
 export function singleRunEnvelope({
   command,
