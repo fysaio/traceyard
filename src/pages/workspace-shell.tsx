@@ -11,7 +11,7 @@ const ConnectRepository = lazy(() =>
 );
 
 const NAV: [path: string, label: string, icon: IconName][] = [
-  ["/investigations", "Investigations", "bug"],
+  ["/investigations", "Change Records", "bug"],
   ["/repositories", "Repositories", "repository"],
   ["/agents", "Agents", "agent"],
 ];
@@ -170,6 +170,7 @@ export function WorkspaceShell({
           </div>
         </header>
         <main id="content" tabIndex={-1} className="content">
+          {project && <OnboardingRail project={project} />}
           {q.isPending ? (
             <Spinner label="Loading your repositories…" />
           ) : q.isError ? (
@@ -227,6 +228,36 @@ export function WorkspaceShell({
         )}
       </div>
     </WorkspaceContext.Provider>
+  );
+}
+
+function OnboardingRail({ project }: { project: { repository?: string | null } }) {
+  const hasRepository = Boolean(project.repository);
+  const steps = [
+    { label: "Choose repository", done: hasRepository, href: "/repositories" },
+    { label: "Configure prerequisite", done: false, href: "/repository-setup" },
+    { label: "Connect agent", done: false, href: "/agents" },
+    { label: "Run first verification", done: false, href: "/investigations" },
+  ];
+  const active = steps.findIndex((step) => !step.done);
+  return (
+    <aside className="onboarding-rail" aria-label="First-run path">
+      <div className="onboarding-intro">
+        <span className="eyebrow">FIRST RUN</span>
+        <strong>{project.repository ?? "Repository setup"}</strong>
+      </div>
+      <ol>
+        {steps.map((step, index) => (
+          <li key={step.label} className={index === active ? "active" : step.done ? "done" : ""}>
+            <a href={step.href}>
+              <span className="onboarding-number">0{index + 1}</span>
+              <span>{step.label}</span>
+              {step.done && <span className="onboarding-state">READY</span>}
+            </a>
+          </li>
+        ))}
+      </ol>
+    </aside>
   );
 }
 

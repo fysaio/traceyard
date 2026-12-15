@@ -226,7 +226,7 @@ export function InvestigationsPage() {
   const recent = (
     <section className="stack">
       <div className="section-head">
-        <h2 className="section-title">Recent</h2>
+        <h2 className="section-title">Recent Change Records</h2>
         <Link className="text-link" to="/agents">
           Use with your agent
         </Link>
@@ -269,8 +269,8 @@ export function InvestigationsPage() {
     <div className="page">
       <PageHeader
         eyebrow={project?.repository ?? undefined}
-        title="Reproduce a failing test"
-        description="Run the exact test that failed, at the commit where it failed. Then check your fix against it."
+        title="Change Records"
+        description="A revision-bound record of the failing test, the committed fix, and the focused evidence collected along the way."
       />
       {handoff && !prefill && (
         <div className="notice">

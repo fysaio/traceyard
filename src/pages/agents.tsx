@@ -38,6 +38,7 @@ export function AgentsPage() {
     [revokeTarget, setRevokeTarget] = useState<Grant | null>(null);
   const project = projects.find((p) => p.id === projectId),
     endpoint = window.location.origin + "/mcp";
+  const setupPrompt = `Connect to the Traceyard remote MCP server at ${endpoint} using OAuth. Preserve my existing MCP settings. Ask me to choose repository access in the browser; do not assume access to other repositories. After connecting, call inspect with section capabilities and report the returned scopes.`;
   const antigravitySetup = `Add a remote MCP server named traceyard to my Antigravity global MCP configuration. Use serverUrl ${endpoint}. Preserve every existing server and setting. The configuration is at ~/.gemini/config/mcp_config.json (under USERPROFILE on Windows). Save the configuration, then tell me how to reload the server and click Authenticate in Customizations > Installed > MCP Servers. Traceyard connects the account first. When I need a repository, show the Traceyard link where I can allow access to that project. Let me complete browser consent and any authorization-code entry myself.`;
   const grants = useQuery({
     queryKey: ["agent-connections", projectId],
@@ -63,8 +64,9 @@ export function AgentsPage() {
   return (
     <div className="page">
       <PageHeader
-        title="Agents & MCP"
-        description="Connect a coding agent to reproduce failures, inspect retained evidence, and verify a fix for the selected repository."
+        eyebrow="STEP 03 / CONNECT AGENT"
+        title="Connect your coding agent"
+        description="Give an MCP-capable agent the smallest access it needs for this repository, then verify the connection before using it."
       />
       <div className="stack-xl">
         <section className="card stack">
@@ -75,9 +77,13 @@ export function AgentsPage() {
             </a>
           </div>
           <p className="muted">
-            This connection starts at Traceyard, then you explicitly allow it to use the selected
-            repository. Access is never broadened to your other repositories automatically.
+            Start with one instruction. OAuth signs the client in first; repository access is a
+            separate approval and is never broadened automatically.
           </p>
+          <div className="setup-instruction">
+            <span>{setupPrompt}</span>
+            <CopyButton value={setupPrompt} label="Copy setup instruction" />
+          </div>
           <div className="segmented" role="group" aria-label="Coding agent">
             {CLIENTS.map(([value, label]) => (
               <button
@@ -132,10 +138,11 @@ export function AgentsPage() {
             </ol>
           )}
           <div className="notice" role="status">
-            <strong>What happens next</strong>
+            <strong>Connection boundary</strong>
             <p>
-              OAuth signs the client in first. Traceyard then asks for access to this repository,
-              not your whole account. You can review or revoke that access below.
+              Local MCP calls do not automatically populate hosted Change Records. Use the
+              repository-scoped actions below and verify the live access row before you ask the
+              agent to reproduce anything.
             </p>
             <p className="muted">No API key is needed. Your client must support remote MCP with OAuth.</p>
           </div>
@@ -151,7 +158,7 @@ export function AgentsPage() {
                 onClick={() => void grants.refetch()}
               >
                 <Icon name={grants.isFetching ? "spinner" : "refresh"} />
-                Refresh
+                Verify connection
               </button>
             </div>
             {grants.isPending ? (
@@ -160,6 +167,7 @@ export function AgentsPage() {
               <ErrorMessage error={grants.error} />
             ) : grants.data.items.length ? (
               <div className="list">
+                <p className="setup-state success" role="status">Live access found. This confirms the connection for the selected repository.</p>
                 {grants.data.items.map((g) => (
                   <div className="row" key={g.id}>
                     <Icon name="agent" />
