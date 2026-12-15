@@ -73,7 +73,7 @@ export function WorkspaceShell({
     <WorkspaceContext.Provider
       value={{ session, projects, projectId, selectProject, openConnect: () => setMenu("connect") }}
     >
-      <div className="shell">
+      <div className="shell workspace-shell">
         <a className="skip-link" href="#content">
           Skip to content
         </a>

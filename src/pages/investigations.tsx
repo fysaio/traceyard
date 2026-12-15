@@ -295,17 +295,17 @@ export function InvestigationsPage() {
         </div>
       )}
       {!project?.repository ? (
-        <div className="stack-xl">
+        <div className="stack-xl first-run-empty">
           <Empty
-            title="Start with a repository"
+            title="Choose your first repository"
             action={
               <button className="btn primary" onClick={openConnect}>
                 <GitHubMark /> Connect repository
               </button>
             }
           >
-            Traceyard reads the code, finds your tests and runs them where your CI already does. No
-            keys to copy.
+            Traceyard indexes the code, finds its tests, and gives you a revision-bound place to
+            reproduce a failure and check the committed fix. You choose the repository access.
           </Empty>
           {!!q.data?.items.length && recent}
         </div>
