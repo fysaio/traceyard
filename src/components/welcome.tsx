@@ -32,13 +32,15 @@ export function Welcome({ session }: { session: AuthSession }) {
         <nav aria-label="Landing page">
           <a href="#proof">Proof</a>
           <a href="#how">How it works</a>
-          <a href="#local-cli">CLI</a>
+          <a href="#local-cli">Local CLI</a>
+          <a href="https://github.com/fysaio/traceyard" target="_blank" rel="noreferrer">
+            GitHub
+          </a>
         </nav>
       </header>
 
       <div id="landing-content">
         <section className="landing-hero" aria-labelledby="hero-title">
-          <div className="landing-kicker">REVISION-BOUND TEST EVIDENCE</div>
           <h1 id="hero-title">Fixed? Show the test.</h1>
           <p className="landing-lede">
             Traceyard helps coding agents reproduce a failing test at the revision where it broke,
@@ -49,7 +51,16 @@ export function Welcome({ session }: { session: AuthSession }) {
               <GitHubMark /> {signInLabel}
             </a>
             <a className="landing-button landing-button-secondary" href="#local-cli">
-              Use the local CLI <span aria-hidden="true">→</span>
+              Use the local CLI <span aria-hidden="true">↗</span>
+            </a>
+            <a
+              className="landing-star-link"
+              href="https://github.com/fysaio/traceyard"
+              target="_blank"
+              rel="noreferrer"
+            >
+              <GitHubMark />
+              Star the project
             </a>
           </div>
           {!session.githubSignInAvailable && (
@@ -58,19 +69,18 @@ export function Welcome({ session }: { session: AuthSession }) {
         </section>
 
         <section className="landing-proof" id="proof" aria-labelledby="proof-title">
-          <div className="section-index">01 / PROOF</div>
           <div className="proof-copy">
             <h2 id="proof-title">A fix should carry its own evidence.</h2>
             <p>
-              This is a real focused verification result from the contributor fixture. It is an
-              example of the evidence Traceyard records—not a claim that the whole application is
-              correct.
+              Here is a real focused verification result from a contributor fixture. It shows the
+              kind of revision-bound evidence Traceyard records, not a claim that the whole
+              application is correct.
             </p>
           </div>
           <figure className="evidence-sheet">
             <figcaption>
-              <span>EXAMPLE / LOCAL PROVISIONAL</span>
-              <span>FOCUSED SCOPE</span>
+              <span>Example evidence</span>
+              <span>Focused scope</span>
             </figcaption>
             <div className="evidence-title">{example.task}</div>
             <div className="evidence-grid">
@@ -91,28 +101,24 @@ export function Welcome({ session }: { session: AuthSession }) {
               </div>
             </div>
             <div className="evidence-verdict">
-              <span>FOCUSED PASS</span>
-              <span>not a full-suite or merge approval</span>
+              <span>Focused pass</span>
+              <span>Not a full-suite or merge approval</span>
             </div>
           </figure>
         </section>
 
         <section className="landing-how" id="how" aria-labelledby="how-title">
-          <div className="section-index">02 / HOW IT WORKS</div>
-          <h2 id="how-title">Reproduce → Fix → Verify</h2>
+          <h2 id="how-title">Reproduce. Fix. Verify.</h2>
           <div className="how-grid">
             <article>
-              <span>01</span>
               <h3>Reproduce</h3>
               <p>Run the failing test at the commit where it broke, locally or through an authorized agent.</p>
             </article>
             <article>
-              <span>02</span>
               <h3>Fix</h3>
               <p>Change the implementation, not the test. Commit the candidate so the revision is clear.</p>
             </article>
             <article>
-              <span>03</span>
               <h3>Verify</h3>
               <p>Run that same focused test against the committed fix and keep the limitations visible.</p>
             </article>
@@ -121,18 +127,17 @@ export function Welcome({ session }: { session: AuthSession }) {
 
         <section className="landing-cli" id="local-cli" aria-labelledby="cli-title">
           <div>
-            <div className="section-index">03 / LOCAL CLI</div>
             <h2 id="cli-title">Use Traceyard where your code lives.</h2>
           </div>
           <div>
-            <p>Install the local CLI or connect an MCP-capable coding agent. Repository access stays explicit.</p>
+            <p>Install the local CLI or connect an MCP-capable coding agent. You choose which repository it can access.</p>
             <code>npx traceyard@0.1.1 setup</code>
           </div>
         </section>
       </div>
 
       <footer className="landing-footer">
-        <span>TRACEYARD / TEST EVIDENCE FOR FIXES</span>
+        <span>Traceyard helps teams show how a fix was checked.</span>
         <nav aria-label="Footer">
           <a href="https://github.com/fysaio/traceyard">GitHub</a>
           <a href="/docs/CLI.md">CLI</a>
