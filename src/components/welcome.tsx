@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { AuthSession } from "../lib/api";
 import { GitHubMark } from "./ui";
 
@@ -9,10 +10,20 @@ const example = {
 };
 
 export function Welcome({ session }: { session: AuthSession }) {
+  const [copied, setCopied] = useState(false);
   const signInHref = session.githubSignInAvailable ? "/api/auth/github/start" : "#local-cli";
   const signInLabel = session.githubSignInAvailable
     ? "Sign in and choose a repository"
     : "GitHub sign-in unavailable";
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText("npx traceyard@0.1.1 setup");
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setCopied(false);
+    }
+  };
 
   return (
     <main className="landing-page">
@@ -85,19 +96,19 @@ export function Welcome({ session }: { session: AuthSession }) {
             <div className="evidence-title">{example.task}</div>
             <div className="evidence-grid">
               <div>
-                <span className="evidence-label">BEFORE</span>
+                <span className="evidence-label">Before</span>
                 <strong>{example.before}</strong>
-                <small>FAILED · 1 test</small>
+                <small>Failed · 1 test</small>
               </div>
               <div>
-                <span className="evidence-label">AFTER</span>
+                <span className="evidence-label">After</span>
                 <strong>{example.after}</strong>
-                <small>PASSED · 1 test</small>
+                <small>Passed · 1 test</small>
               </div>
               <div>
-                <span className="evidence-label">TEST</span>
+                <span className="evidence-label">Test</span>
                 <strong>{example.test}</strong>
-                <small>unchanged</small>
+                <small>Unchanged</small>
               </div>
             </div>
             <div className="evidence-verdict">
@@ -131,7 +142,16 @@ export function Welcome({ session }: { session: AuthSession }) {
           </div>
           <div>
             <p>Install the local CLI or connect an MCP-capable coding agent. You choose which repository it can access.</p>
-            <code>npx traceyard@0.1.1 setup</code>
+            <div className="landing-install">
+              <code>npx traceyard@0.1.1 setup</code>
+              <button
+                className="landing-copy"
+                type="button"
+                onClick={() => void handleCopy()}
+              >
+                {copied ? "Copied" : "Copy"}
+              </button>
+            </div>
           </div>
         </section>
       </div>
@@ -139,9 +159,12 @@ export function Welcome({ session }: { session: AuthSession }) {
       <footer className="landing-footer">
         <span>Traceyard helps teams show how a fix was checked.</span>
         <nav aria-label="Footer">
-          <a href="https://github.com/fysaio/traceyard">GitHub</a>
-          <a href="/docs/CLI.md">CLI</a>
-          <a href="/docs/MCP.md">MCP</a>
+          <a href="#proof">Proof</a>
+          <a href="#how">How it works</a>
+          <a href="#local-cli">Local CLI</a>
+          <a href="https://github.com/fysaio/traceyard" target="_blank" rel="noreferrer">GitHub</a>
+          <a href="https://github.com/fysaio/traceyard/blob/main/docs/CLI.md" target="_blank" rel="noreferrer">CLI</a>
+          <a href="https://github.com/fysaio/traceyard/blob/main/docs/MCP.md" target="_blank" rel="noreferrer">MCP</a>
           <span>MIT</span>
         </nav>
       </footer>
