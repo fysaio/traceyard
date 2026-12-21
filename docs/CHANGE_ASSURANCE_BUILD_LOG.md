@@ -40,7 +40,8 @@ Base commit on `origin/main`: `bdf55cf54e882148e936a080f2927c2043ce4842`
 - **Stage 0**: Baseline audited, branch `feat/change-assurance` created, build log initialized.
 - **Stage 1**: System intelligence & snapshot foundations implemented (`4288d87`).
 - **Stage 2**: Engineering contract registry & OpenAPI compatibility engine implemented (`448c77c`).
-- **Stage 3**: Cross-system impact engine implemented:
-  - Contracts: `shared/contracts/impact-analysis.ts` (`ChangeSet`, `ImpactFinding`, `ImpactCoverage`, `ImpactAnalysisResult`).
-  - Core: `packages/core/src/impact-engine.mjs` + `.d.mts` (deterministic bounded impact closure across monorepos and multi-repo workspace snapshots, certainty propagation, explicit incomplete/inaccessible consumer tracking, integration with `change-planner.mjs`).
-  - Tests: `tests/unit/impact-engine.test.ts` (2/2). Next: Stage 4 (Assurance compiler and proof obligations).
+- **Stage 3**: Cross-system impact engine implemented (`9655aa4`).
+- **Stage 4**: Assurance compiler and proof obligations implemented:
+  - Contracts: `shared/contracts/assurance.ts` (`ProofObligation`, `ObligationStatus`, `AssuranceOutcome`, `AssurancePolicy`, `AuthorizedException`, `ChangeRecord`).
+  - Core: `packages/core/src/assurance-compiler.mjs` + `.d.mts` (deterministic obligation derivation, coverage/unknown/unapproved-contract gating, stale invalidation on commit/snapshot/policy/contract changes, and outcome derivation with expiry-checked authorized exceptions).
+  - Tests: `tests/unit/assurance-compiler.test.ts` (4/4). Next: Stage 5 (Validation adapters and evidence binding).
