@@ -45,7 +45,14 @@ Base commit on `origin/main`: `bdf55cf54e882148e936a080f2927c2043ce4842`
 - **Stage 5**: Validation adapters and evidence binding implemented (`2559f90`).
 - **Stage 6**: Change Record assurance cases implemented (`f9f33fd`).
 - **Stage 7**: Composition assurance and merge queue implemented (`5742fd3`).
-- **Stage 8**: Repository policy enforcement and GitHub Check mapping implemented:
-  - Service: `worker/services/assurance-enforcement-service.ts` (`buildGitHubCheckRunPayload`, `publishAssuranceGitHubCheck`). Rejects superseded or provisional local assessments; maps `SATISFIED` and `AUTHORIZED_EXCEPTION` to `success`, `VIOLATION` to `failure`, and `INSUFFICIENT_EVIDENCE` to `action_required`.
-  - Route: `POST /api/assessments/:assessmentId/github-check` in `worker/api/routes/assessments.ts`, plus strict Zod validation on `PUT /api/repositories/:repositoryId/assurance-policy`.
-  - Tests: `tests/integration/policy-enforcement.test.ts` (2/2). Next: Stage 9 (Unify agent-native MCP, CLI, API, and hardening).
+- **Stage 8**: Repository policy enforcement and GitHub Check mapping implemented (`33786fd`).
+- **Stage 9–10**: Agent-native hosted MCP assurance tools & scale baseline implemented:
+  - Hosted MCP (`worker/mcp/server.ts`): added `assurance_context`, `query_system_graph`, `get_contracts`, `assess_change`, `get_assessment`, and `propose_contract` using shared `agentResult` output budgeting.
+  - Authorization & isolation: `assess_change` and `propose_contract` require `investigations:run` scope; `propose_contract` always runs with `actorKind: "agent"` and `approvalStatus: "agent_proposed"` (cannot self-approve); all tools enforce workspace isolation via `selected.userId`.
+  - Tests: `tests/integration/assurance-mcp.test.ts` (1/1), `tests/unit/assurance-scale.test.ts` (1/1, 21 packages / 200+ modules indexed, queried, impact-analyzed, and obligation-compiled in ~135ms).
+
+### Known Remaining Items (Future Iterations)
+- **Additional contract adapters**: `asyncapi`, `protobuf`, `graphql`, `db_schema`, and `db_migration` adapters currently return `unsupported_feature` (fail-closed) through the extensible adapter registry in `packages/core/src/contract-compatibility.mjs`.
+- **Hosted attestation**: `HOSTED_ATTESTED` remains distinct from `HOSTED_UNATTESTED`; a trusted supervisor/reporting path is still required before hosted execution emits `HOSTED_ATTESTED` evidence automatically.
+- **Pre-existing Windows baseline failures**: 13 unit tests in 4 pre-existing files (`local-evidence`, `cli-setup`, `request-runner`, `telemetry-relay`) fail on the Windows host as recorded at Stage 0.
+- **Local CLI parity**: local `packages/cli/src/mcp.mjs` retains existing investigation/check tools; wiring the new assurance core modules directly into CLI subcommands is a straightforward follow-up.
