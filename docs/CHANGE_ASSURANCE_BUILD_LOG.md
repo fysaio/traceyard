@@ -41,7 +41,7 @@ Base commit on `origin/main`: `bdf55cf54e882148e936a080f2927c2043ce4842`
 - **Stage 1**: System intelligence & snapshot foundations implemented (`4288d87`).
 - **Stage 2**: Engineering contract registry & OpenAPI compatibility engine implemented (`448c77c`).
 - **Stage 3**: Cross-system impact engine implemented (`9655aa4`).
-- **Stage 4**: Assurance compiler and proof obligations implemented:
-  - Contracts: `shared/contracts/assurance.ts` (`ProofObligation`, `ObligationStatus`, `AssuranceOutcome`, `AssurancePolicy`, `AuthorizedException`, `ChangeRecord`).
-  - Core: `packages/core/src/assurance-compiler.mjs` + `.d.mts` (deterministic obligation derivation, coverage/unknown/unapproved-contract gating, stale invalidation on commit/snapshot/policy/contract changes, and outcome derivation with expiry-checked authorized exceptions).
-  - Tests: `tests/unit/assurance-compiler.test.ts` (4/4). Next: Stage 5 (Validation adapters and evidence binding).
+- **Stage 4**: Assurance compiler and proof obligations implemented (`432d9f6`).
+- **Stage 5**: Validation adapters and evidence binding implemented:
+  - Core: `packages/core/src/validation-adapters.mjs` + `.d.mts` (`evaluateEvidenceForObligation`, `OPENAPI_COMPATIBILITY_ADAPTER`, `meetsTrustThreshold`). Enforces exact commit/worktree/policy binding and trust hierarchy (`LOCAL_PROVISIONAL < HOSTED_UNATTESTED < HOSTED_ATTESTED`), keeping execution state separate from engineering claim.
+  - Tests: `tests/unit/validation-adapters.test.ts` (3/3). Next: Stage 6 (Change Record assurance cases).
