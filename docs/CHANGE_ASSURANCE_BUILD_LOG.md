@@ -39,8 +39,8 @@ Base commit on `origin/main`: `bdf55cf54e882148e936a080f2927c2043ce4842`
 ### Checkpoints
 - **Stage 0**: Baseline audited, branch `feat/change-assurance` created, build log initialized.
 - **Stage 1**: System intelligence & snapshot foundations implemented (`4288d87`).
-- **Stage 2**: Engineering contract registry & OpenAPI compatibility engine implemented:
-  - Contracts: `shared/contracts/contracts-registry.ts` (contract types, approval statuses, directional compatibility policies, findings, assessments).
-  - Core: `packages/core/src/contract-compatibility.mjs` + `.d.mts` (OpenAPI 3.x & JSON Schema normalizer, local `$ref` resolution, semantic directional compatibility, fail-closed on invalid specs and unsupported features, extensible adapter registry).
-  - Persistence & API: `migrations/0027_contracts_registry.sql`, `worker/services/contract-registry-service.ts`, `worker/api/routes/contracts.ts` (`/api/contracts`, `/api/contracts/:id/approval`, `/api/contracts/:id/compatibility`), enforcing agent vs maintainer approval boundaries.
-  - Tests: `tests/unit/contract-compatibility.test.ts` (12/12), `tests/integration/contracts-registry.test.ts` (1/1). Next: Stage 3 (Cross-system impact engine).
+- **Stage 2**: Engineering contract registry & OpenAPI compatibility engine implemented (`448c77c`).
+- **Stage 3**: Cross-system impact engine implemented:
+  - Contracts: `shared/contracts/impact-analysis.ts` (`ChangeSet`, `ImpactFinding`, `ImpactCoverage`, `ImpactAnalysisResult`).
+  - Core: `packages/core/src/impact-engine.mjs` + `.d.mts` (deterministic bounded impact closure across monorepos and multi-repo workspace snapshots, certainty propagation, explicit incomplete/inaccessible consumer tracking, integration with `change-planner.mjs`).
+  - Tests: `tests/unit/impact-engine.test.ts` (2/2). Next: Stage 4 (Assurance compiler and proof obligations).
