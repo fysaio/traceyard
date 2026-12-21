@@ -1,6 +1,7 @@
 import { workspaceRoutes } from "./routes/workspace";
 import { investigationCiRoutes, investigationRoutes } from "./routes/investigations";
 import { repositoryIndexRoutes } from "./routes/repository-index";
+import { systemGraphRoutes } from "./routes/system-graph";
 import { investigationExecutionRoutes } from "./routes/investigation-execution";
 import { verificationRoutes } from "./routes/verifications";
 import { authorizationFailurePage, oauthRoutes } from "../mcp/oauth-routes";
@@ -63,6 +64,7 @@ export function createApp(options: { githubFetch?: typeof fetch } = {}): Hono<Ap
   app.route("/api", investigationCiRoutes(options.githubFetch));
   app.route("/api", investigationRoutes);
   app.route("/api", repositoryIndexRoutes(options.githubFetch));
+  app.route("/api", systemGraphRoutes());
   app.route("/api", investigationExecutionRoutes(options.githubFetch));
   app.route("/api", verificationRoutes(options.githubFetch));
   app.route("/api", recordingRoutes(options.githubFetch));

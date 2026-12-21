@@ -1,0 +1,45 @@
+# Traceyard Change Assurance — Build Log
+
+Branch: `feat/change-assurance`  
+Base commit on `origin/main`: `bdf55cf54e882148e936a080f2927c2043ce4842`
+
+## Stage 0 — Baseline Audit & Architecture Map
+
+### Baseline Verification Results (Clean Checkout)
+- `npm run lint`: **PASS** (exit 0; note: must not run concurrently with `test:unit` because `test:unit` creates/deletes `.traceyard-package-*` temp directories).
+- `npm run typecheck`: **PASS** (exit 0).
+- `npm run test:integration`: **PASS** (17/17 test files, 142/142 tests).
+- `npm run test:unit`: **26/33 files passed, 7 failed** (254 passed, 13 failed, 3 skipped out of 270 tests). Pre-existing failures on Windows host:
+  - `tests/unit/local-evidence.test.ts` (2 failed: symlink handling in working-tree snapshots)
+  - `tests/unit/cli-setup.test.ts` (1 failed: pnpm workspace setup test)
+  - `tests/unit/request-runner.test.ts` (2 failed: app port listen timeout in 30s)
+  - `tests/unit/telemetry-relay.test.ts` (2 failed: `.env.traceyard` local run timeout/fetch)
+- `npm run build` & `npm run build:managed`: running/verified at baseline.
+
+### Architecture Map: Existing vs. Target
+
+| Target Layer | Existing Foundations (Reuse & Evolve) | Gaps / Missing Capabilities |
+|---|---|---|
+| 1. System Intelligence | `packages/core/src/repository-index.mjs`, `capabilities.mjs`, `shared/contracts/repository-index.ts`, `capability-profile.ts`, `worker/services/repository-index-service.ts`, `migrations/0017_repository_indexes.sql` | No typed entity/relationship graph, no relationship provenance (`Confirmed`, `Candidate`, `Unknown`, `Unsupported`, `Stale`), no cross-repo workspace graph, no incremental graph updates or graph query API. |
+| 2. Engineering Contracts | None (only `requiredCheckPolicyBindingSchema` in `shared/contracts/evidence.ts` and `verification.ts`) | No contract registry, no immutable contract versions, no ownership/approval workflow, no OpenAPI/JSON-Schema/AsyncAPI/Protobuf/GraphQL/SQL adapters, no deterministic semantic compatibility engine. |
+| 3. Change & Impact Closure | `packages/core/src/change-planner.mjs`, `shared/contracts/change-aware-plan.ts`, `packages/cli/src/workflow.mjs` | Only local file-import reverse-dependency planning; no contract-to-consumer impact closure, no cross-repo impact, no explicit incomplete/external consumer tracking tied to policy. |
+| 4. Assurance Compiler | None | No deterministic obligation derivation, no obligation lifecycle (`PENDING`, `READY`, `RUNNING`, `SATISFIED`, `VIOLATED`, `INSUFFICIENT_EVIDENCE`, `BLOCKED`, `STALE`, `WAIVED_BY_AUTHORIZED_EXCEPTION`), no invalidation on snapshot/contract/policy change. |
+| 5. Validation & Evidence | `packages/core/src/evidence.mjs`, `shared/contracts/evidence.ts`, `worker/services/verification-evidence.ts`, `runner/` | Revision-bound evidence envelopes exist (`LOCAL_PROVISIONAL`, `HOSTED_UNATTESTED`, `HOSTED_ATTESTED`), but not yet bound to contract versions, graph snapshots, or proof obligations; no contract validation adapters. |
+| 6. Change Records | `worker/services/verification-service.ts`, `investigation-service.ts`, `migrations/0016`, `0018`, `0019`, `0024` | Centered on debugging `investigations` + `verification`; no durable, immutable Change Record assurance case with 4 outcomes (`SATISFIED`, `VIOLATION`, `INSUFFICIENT_EVIDENCE`, `AUTHORIZED_EXCEPTION`) and authorized exceptions. |
+| 7. Composition Assurance | None | No `merge_group` webhook handling, no multi-PR/combined-revision assessment, no composition conflict detection. |
+| 8. Policy & Enforcement | `migrations/0025_verification_check_policy.sql`, `worker/repositories/github-checks.ts`, `github.ts` | GitHub ruleset reference only; no repository-owned assurance policy governing contract authority, unknowns, evidence trust, exceptions, and GitHub Check status. |
+| 9. Agent Interfaces | `packages/cli/src/mcp.mjs`, `main.mjs`, `worker/mcp/server.ts`, `authorization.ts`, `packages/core/src/agent-result.mjs` | Local and hosted MCPs are investigation-centric; need unified, token-budgeted assurance tools (context, graph, contracts, impact, obligations, validation, evidence, proposals) with strict auth separation. |
+
+### Key Architectural Constraints & Security Boundaries
+- **Migrations**: `migrations/` has a duplicate `0025_` prefix (`0025_drop_legacy_tables.sql`, `0025_verification_check_policy.sql`). New additive migrations must start at `0026_...sql`.
+- **Auth & Identity**: `worker/mcp/authorization.ts` enforces OAuth grants and `mcp_project_permissions` per project. Cross-repository workspace access must strictly respect project/grant authorization boundaries.
+- **Evidence Trust**: `HOSTED_ATTESTED` requires a trusted supervisor path; never promote `HOSTED_UNATTESTED` or `LOCAL_PROVISIONAL` without actual boundary enforcement.
+- **Determinism**: Zero LLM calls in the assurance decision path.
+
+### Checkpoints
+- **Stage 0**: Baseline audited, branch `feat/change-assurance` created, build log initialized.
+- **Stage 1**: System intelligence & snapshot foundations implemented:
+  - Contracts: `shared/contracts/system-graph.ts` (typed entities, typed relationships, provenance categories, relationship states, immutable snapshots, coverage, diff, graph query).
+  - Core: `packages/core/src/system-graph.mjs` + `.d.mts` (deterministic snapshot builder consuming `repository-index.mjs`, multi-repo workspace merge, incremental updates, snapshot diffs, bounded paginated graph queries).
+  - Persistence & API: `migrations/0026_system_graph.sql`, `worker/services/system-graph-service.ts`, `worker/api/routes/system-graph.ts` (`POST /api/system/snapshots`, `GET /api/system/snapshots/latest`, `GET /api/system/snapshots/diff`, `GET /api/system/snapshots/:snapshotId`, `GET /api/system/graph/query`).
+  - Tests: `tests/unit/system-graph.test.ts` (4/4), `tests/integration/system-graph.test.ts` (1/1). Next: Stage 2 (Engineering contract registry & OpenAPI compatibility).
