@@ -378,7 +378,7 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
           status: 200,
         });
       }
-      const filesMatch = /\/pulls\/(\d+)\/files$/.exec(url);
+      const filesMatch = /\/pulls\/(\d+)\/files(?:\?|$)/.exec(url);
       if (filesMatch) {
         const num = Number(filesMatch[1]);
         const entry = prFilesByNumber[num];
@@ -463,32 +463,40 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
     expect(resUnverified.status).toBe("BLOCKED");
     expect(postedChecks.at(-1)).toEqual({ head_sha: shaUnverified, conclusion: "action_required" });
 
-    // Case 3: Compatible combined change WITH combined-revision SATISFIED evidence -> COMPLETED / success
+    // Case 3: Compatible combined change WITH real verified ChangeRecord -> COMPLETED / success
     const shaCompatible = "3".repeat(40);
-    await env.DB.prepare(
-      `INSERT INTO change_records(
-        assessment_id, workspace_id, project_id, repository_id, candidate_commit, worktree_fingerprint,
-        snapshot_id, policy_fingerprint, compiler_version, outcome, superseded_by_assessment_id,
-        record_json, created_at, updated_at
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    )
-      .bind(
-        "asmt_" + "3".repeat(24),
-        user.userId,
-        user.projectA,
-        user.projectA,
-        shaCompatible,
-        null,
-        snap.snapshotId,
-        "0".repeat(64),
-        "compiler/1.0.0",
-        "SATISFIED",
-        null,
-        "{}",
-        now,
-        now,
-      )
-      .run();
+    const compatAsmt = await createChangeAssessment(env.DB, user.userId, "maintainer", {
+      snapshotId: snap.snapshotId,
+      projectId: user.projectA,
+      changeSet: {
+        changeId: "chg_mg_compat",
+        repositoryId: user.projectA,
+        headCommit: shaCompatible,
+        changedPaths: ["openapi.json"],
+        isProvisionalLocal: false,
+        source: "merge_group",
+      },
+      policyOverride: { requireApprovedContractsOnly: false },
+    });
+    const compatObl = compatAsmt.obligations.find((o) => o.validationType === "contract_compatibility")!;
+    const { envelope: mgCompatEnv } = OPENAPI_COMPATIBILITY_ADAPTER.execute({
+      obligation: compatObl,
+      baseSpec,
+      candidateSpec: baseSpec,
+      repositoryId: user.projectA,
+      runId: "run_mg_compat",
+      requestId: "req_mg_compat",
+      source: "HOSTED_ATTESTED",
+    });
+    await submitEvidenceToAssessment(
+      env.DB,
+      user.userId,
+      compatAsmt.assessmentId,
+      "supervisor",
+      mgCompatEnv,
+      compatObl.obligationId,
+      { trustedSupervisor: true, projectId: user.projectA },
+    );
     const resCompat = await processMergeGroupEvent(
       ghEnv,
       {

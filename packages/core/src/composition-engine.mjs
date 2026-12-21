@@ -5,6 +5,12 @@ import { analyzeCrossSystemImpact } from "./impact-engine.mjs";
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
+function formatChangeIds(ids) {
+  const sorted = [...ids].sort(compare);
+  if (sorted.length <= 5) return sorted.join(", ");
+  return `${sorted.slice(0, 5).join(", ")} (+${sorted.length - 5} more)`;
+}
+
 function conflictIdFor(kind, involvedChangeIds, key) {
   return `conf_${sha256(canonicalJson({ kind, involvedChangeIds: [...involvedChangeIds].sort(compare), key })).slice(0, 24)}`;
 }
@@ -23,6 +29,7 @@ export function assessComposition({
   baseContracts = [],
   snapshot = null,
   combinedVerified = false,
+  incompleteCoverageReasons = [],
   createdAt = new Date().toISOString(),
 }) {
   if (!Array.isArray(candidates) || candidates.length === 0) {
@@ -53,7 +60,7 @@ export function assessComposition({
         conflictId: conflictIdFor("overlapping_migration_or_shared_surface", ids, path),
         kind: "overlapping_migration_or_shared_surface",
         severity: "breaking",
-        description: `Multiple candidate changes (${ids.join(", ")}) modify "${path}".`,
+        description: `Multiple candidate changes (${formatChangeIds(ids)}) modify "${path}".`.slice(0, 500),
         involvedChangeIds: [...ids].sort(compare),
         contractId: null,
         affectedPaths: [path],
@@ -68,7 +75,7 @@ export function assessComposition({
       conflictId: conflictIdFor("overlapping_migration_or_shared_surface", ids, "migrations"),
       kind: "overlapping_migration_or_shared_surface",
       severity: "breaking",
-      description: `Multiple candidate changes (${ids.join(", ")}) modify database migrations concurrently; ordering must be verified on the combined revision.`,
+      description: `Multiple candidate changes (${formatChangeIds(ids)}) modify database migrations concurrently; ordering must be verified on the combined revision.`.slice(0, 500),
       involvedChangeIds: ids,
       contractId: null,
       affectedPaths: paths,
@@ -168,9 +175,11 @@ export function assessComposition({
   }
 
   const hasBreaking = conflicts.some((c) => c.severity === "breaking");
+  const hasIncompleteCoverage =
+    Array.isArray(incompleteCoverageReasons) && incompleteCoverageReasons.length > 0;
   const outcome = hasBreaking
     ? "VIOLATION"
-    : combinedVerified && conflicts.length === 0
+    : !hasIncompleteCoverage && combinedVerified && conflicts.length === 0
       ? "SATISFIED"
       : "INSUFFICIENT_EVIDENCE";
 

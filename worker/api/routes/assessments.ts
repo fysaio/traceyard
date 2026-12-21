@@ -145,7 +145,6 @@ export function assessmentRoutes() {
           baseCommit: z.string().regex(/^[a-f0-9]{40}$/).nullable().optional(),
           snapshotId: z.string().regex(/^snap_[a-f0-9]{24}$/).optional(),
           candidates: z.array(compositionCandidateSchema).min(1),
-          combinedVerified: z.boolean().optional(),
         })
         .strict(),
       await readJsonBody(c),

@@ -7,6 +7,7 @@ import type { EngineeringContractRecord } from "../../shared/contracts/contracts
 import { randomId } from "../lib/crypto";
 import { nowIso } from "../lib/time";
 import { githubRequest } from "../repositories/github";
+import { verifyCombinedChangeRecord } from "./change-record-service";
 import { listContracts } from "./contract-registry-service";
 import { getSystemSnapshot } from "./system-graph-service";
 
@@ -21,10 +22,10 @@ export interface MergeGroupWebhookPayload {
   };
 }
 
-function parsePrNumbersFromRef(headRef?: string): number[] {
+function parsePrNumbersFromRef(headRef?: string): Array<{ number: number; head_sha?: string }> {
   if (!headRef) return [];
   const match = /\/pr-(\d+)(?:-|$)/.exec(headRef);
-  return match ? [Number(match[1])] : [];
+  return match ? [{ number: Number(match[1]) }] : [];
 }
 
 function decodeBase64Json(content: string): unknown {
@@ -129,7 +130,6 @@ export async function processMergeGroupEvent(
     };
   }
 
-  // Record RECEIVED -> QUEUED -> ASSESSING
   await env.DB.prepare(
     `INSERT INTO merge_group_events(
       event_id, repository_id, head_sha, base_sha, head_ref, action, status, created_at, updated_at
@@ -180,26 +180,44 @@ export async function processMergeGroupEvent(
     };
   }
 
-  // 1. Identify constituent PRs
-  let prNumbers: number[] = (mg.constituent_pulls ?? []).map((p) => p.number);
-  if (prNumbers.length === 0) {
+  const incompleteReasons: string[] = [];
+
+  // 1. Identify constituent PRs with exact expected revisions
+  let constituentPulls: Array<{ number: number; head_sha?: string }> =
+    mg.constituent_pulls ?? [];
+  if (constituentPulls.length === 0) {
     try {
-      const pulls = await githubRequest<Array<{ number: number }>>(
+      const pulls = await githubRequest<
+        Array<{ number: number; head?: { sha?: string } }>
+      >(
         env,
         repo.installation_id,
-        `/repos/${repo.full_name}/commits/${mg.head_sha}/pulls`,
+        `/repos/${repo.full_name}/commits/${mg.head_sha}/pulls?per_page=100`,
         {},
         fetcher,
       );
       if (Array.isArray(pulls) && pulls.length > 0) {
-        prNumbers = pulls.map((p) => p.number);
+        constituentPulls = pulls.map((p) => ({
+          number: p.number,
+          ...(p.head?.sha ? { head_sha: p.head.sha } : {}),
+        }));
+        if (pulls.length >= 100) {
+          incompleteReasons.push(
+            "Constituent PR enumeration reached 100 items and may be incomplete.",
+          );
+        }
       }
     } catch {
-      // Fallback to head_ref parsing
+      incompleteReasons.push(
+        `Failed to enumerate constituent pull requests for ${mg.head_sha}.`,
+      );
     }
   }
-  if (prNumbers.length === 0) {
-    prNumbers = parsePrNumbersFromRef(mg.head_ref);
+  if (constituentPulls.length === 0) {
+    constituentPulls = parsePrNumbersFromRef(mg.head_ref);
+  }
+  if (constituentPulls.length === 0) {
+    incompleteReasons.push("No constituent pull requests identified for merge group.");
   }
 
   const contracts = await listContracts(env.DB, repo.owner_user_id, undefined, repo.project_id);
@@ -217,9 +235,11 @@ export async function processMergeGroupEvent(
     });
   }
 
-  // 2. Fetch constituent PR metadata, changed files, and contract deltas
+  // 2. Fetch constituent PR metadata, paginated changed files, and contract deltas.
+  // Never continue silently with partial candidates if any constituent PR fails.
   const candidates: CompositionCandidate[] = [];
-  for (const prNum of prNumbers) {
+  for (const constituent of constituentPulls) {
+    const prNum = constituent.number;
     try {
       const pr = await githubRequest<{ number: number; head: { sha: string } }>(
         env,
@@ -228,15 +248,44 @@ export async function processMergeGroupEvent(
         {},
         fetcher,
       );
-      const files = await githubRequest<Array<{ filename: string }>>(
-        env,
-        repo.installation_id,
-        `/repos/${repo.full_name}/pulls/${prNum}/files`,
-        {},
-        fetcher,
-      );
-      const changedPaths = files.map((f) => f.filename).filter(Boolean);
-      if (changedPaths.length === 0) continue;
+      if (constituent.head_sha && pr.head.sha !== constituent.head_sha) {
+        incompleteReasons.push(
+          `PR #${prNum} head SHA changed (${pr.head.sha}) from merge-group constituent SHA (${constituent.head_sha}).`,
+        );
+        continue;
+      }
+
+      // Paginate changed files completely
+      const changedPaths: string[] = [];
+      const maxPages = 30;
+      let page = 1;
+      while (page <= maxPages) {
+        const pageFiles = await githubRequest<Array<{ filename: string }>>(
+          env,
+          repo.installation_id,
+          `/repos/${repo.full_name}/pulls/${prNum}/files?per_page=100&page=${page}`,
+          {},
+          fetcher,
+        );
+        if (!Array.isArray(pageFiles)) {
+          incompleteReasons.push(`Invalid file list response for PR #${prNum} page ${page}.`);
+          break;
+        }
+        for (const f of pageFiles) {
+          if (f.filename) changedPaths.push(f.filename);
+        }
+        if (pageFiles.length < 100) break;
+        if (page === maxPages) {
+          incompleteReasons.push(`Changed files for PR #${prNum} exceeded ${maxPages} pages.`);
+          break;
+        }
+        page += 1;
+      }
+
+      if (changedPaths.length === 0) {
+        incompleteReasons.push(`PR #${prNum} returned no changed files.`);
+        continue;
+      }
 
       const contractDeltas: CompositionCandidate["contractDeltas"] = [];
       for (const c of contractsWithRaw) {
@@ -249,15 +298,21 @@ export async function processMergeGroupEvent(
               {},
               fetcher,
             );
-            if (fileData.encoding === "base64") {
-              contractDeltas.push({
-                contractId: c.contractId,
-                contractName: c.name,
-                candidateSpec: decodeBase64Json(fileData.content),
-              });
+            if (fileData.encoding !== "base64") {
+              incompleteReasons.push(
+                `Contract source ${c.sourcePath} at ${pr.head.sha} returned unsupported encoding.`,
+              );
+              continue;
             }
+            contractDeltas.push({
+              contractId: c.contractId,
+              contractName: c.name,
+              candidateSpec: decodeBase64Json(fileData.content),
+            });
           } catch {
-            // If spec cannot be fetched, leave delta missing so assessment cannot claim SATISFIED
+            incompleteReasons.push(
+              `Failed to retrieve or parse contract ${c.sourcePath} for PR #${prNum} at ${pr.head.sha}.`,
+            );
           }
         }
       }
@@ -265,26 +320,35 @@ export async function processMergeGroupEvent(
       candidates.push({
         changeId: `pr_${prNum}`,
         headCommit: pr.head.sha,
-        changedPaths,
+        changedPaths: [...new Set(changedPaths)],
         contractDeltas,
       });
     } catch {
-      // Missing constituent PR details will leave candidates incomplete
+      incompleteReasons.push(`Failed to retrieve constituent PR #${prNum} details.`);
     }
   }
 
-  // 3. Check if we have verified combined-revision evidence for exact mergeGroupCommit
-  const combinedRecord = await env.DB.prepare(
-    "SELECT outcome FROM change_records WHERE workspace_id=? AND project_id=? AND candidate_commit=? AND superseded_by_assessment_id IS NULL ORDER BY created_at DESC LIMIT 1",
-  )
-    .bind(repo.owner_user_id, repo.project_id, mg.head_sha)
-    .first<{ outcome: string }>();
-  const combinedVerified = combinedRecord?.outcome === "SATISFIED";
+  if (candidates.length !== constituentPulls.length) {
+    incompleteReasons.push(
+      `Retrieved ${candidates.length} of ${constituentPulls.length} constituent PRs.`,
+    );
+  }
+
+  // 3. Independently validate combined-revision ChangeRecord (never trust raw outcome column)
+  const combinedVerification = await verifyCombinedChangeRecord(
+    env.DB,
+    repo.owner_user_id,
+    repo.project_id,
+    mg.head_sha,
+  );
 
   let outcome: "SATISFIED" | "VIOLATION" | "INSUFFICIENT_EVIDENCE" | "AUTHORIZED_EXCEPTION" =
     "INSUFFICIENT_EVIDENCE";
   let compositionId: string | null = null;
-  let summaryText = "Constituent PR information or combined-revision evidence is missing.";
+  let summaryText =
+    incompleteReasons.length > 0
+      ? incompleteReasons.join(" ")
+      : combinedVerification.reason;
 
   if (candidates.length > 0) {
     let snapshot;
@@ -303,19 +367,23 @@ export async function processMergeGroupEvent(
         candidates,
         baseContracts: contractsWithRaw,
         snapshot,
-        combinedVerified,
+        combinedVerified: combinedVerification.verified && incompleteReasons.length === 0,
+        incompleteCoverageReasons: incompleteReasons,
         createdAt: nowIso(),
       }),
     );
 
     compositionId = assessment.compositionId;
     outcome = assessment.outcome;
-    summaryText =
-      assessment.conflicts.length > 0
-        ? `Detected ${assessment.conflicts.length} composition conflict(s): ${assessment.conflicts.map((c) => c.description).join(" | ")}`
-        : outcome === "SATISFIED"
-          ? `Combined revision ${mg.head_sha} verified with zero conflicts.`
-          : `No static conflicts detected across ${candidates.length} PR(s), but combined-revision verification evidence for ${mg.head_sha} is missing.`;
+    if (assessment.conflicts.length > 0) {
+      summaryText = `Detected ${assessment.conflicts.length} composition conflict(s): ${assessment.conflicts.map((c) => c.description).join(" | ")}`;
+    } else if (incompleteReasons.length > 0) {
+      summaryText = `Incomplete merge-group coverage: ${incompleteReasons.join(" ")}`;
+    } else if (outcome === "SATISFIED") {
+      summaryText = `Combined revision ${mg.head_sha} verified via ${combinedVerification.assessmentId} with zero conflicts.`;
+    } else {
+      summaryText = combinedVerification.reason;
+    }
 
     await env.DB.prepare(
       `INSERT INTO composition_assessments(
@@ -381,15 +449,16 @@ export async function processMergeGroupEvent(
 
   await env.DB.prepare(
     `UPDATE merge_group_events
-     SET status=?, outcome=?, composition_id=?, constituent_prs_json=?, check_run_id=?, updated_at=?
+     SET status=?, outcome=?, composition_id=?, constituent_prs_json=?, check_run_id=?, error_message=?, updated_at=?
      WHERE event_id=?`,
   )
     .bind(
       finalStatus,
       outcome,
       compositionId,
-      JSON.stringify(prNumbers),
+      JSON.stringify(constituentPulls.map((p) => p.number)),
       checkRunId,
+      incompleteReasons.length > 0 ? incompleteReasons.join(" ") : null,
       nowIso(),
       eventId,
     )

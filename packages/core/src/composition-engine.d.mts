@@ -14,5 +14,6 @@ export function assessComposition(input: {
   baseContracts?: Array<EngineeringContractRecord & { rawSpec?: unknown }>;
   snapshot?: SystemSnapshot | null;
   combinedVerified?: boolean;
+  incompleteCoverageReasons?: string[];
   createdAt?: string;
 }): CompositionAssessment;

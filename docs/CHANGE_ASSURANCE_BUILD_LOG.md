@@ -68,6 +68,21 @@ Base commit on `origin/main`: `bdf55cf54e882148e936a080f2927c2043ce4842`
     - `npm run lint`: **PASS**.
     - `npm run typecheck`, `npm run build`, `npm run build:managed`: **PASS**.
     - `npm run test:integration` (including `assurance-hardening-pass2.test.ts`): **25/25 files, 158/158 tests PASS**.
+- **Hardening Pass 3**:
+  - **Removed caller-controlled `combinedVerified`** (`worker/api/routes/assessments.ts`, `worker/services/change-record-service.ts`): `POST /api/compositions/assess` no longer accepts `combinedVerified`; `assessAndSaveComposition` derives `combinedVerified` exclusively from `verifyCombinedChangeRecord`.
+  - **Combined ChangeRecord verification** (`worker/services/change-record-service.ts`): `verifyCombinedChangeRecord` never trusts `change_records.outcome`; it parses `record_json` with `changeRecordSchema`, checks supersession and non-provisional exact commit match, runs `checkAndInvalidateStaleAssessment`, and re-evaluates every obligation against attached `EvidenceEnvelope`s with `evaluateEvidenceForObligation` and `deriveAssuranceOutcome`.
+  - **Complete merge-group constituent coverage** (`worker/services/merge-group-service.ts`, `packages/core/src/composition-engine.mjs` + `.d.mts`): never continues with partial PR candidates, verifies constituent `head_sha` when provided, paginates `/pulls/:number/files` (`per_page=100`, up to 30 pages), fails closed on incomplete PR enumeration (100+ PRs) or contract source fetch/parse failures, and passes `incompleteCoverageReasons` to `assessComposition` so conflict-free compositions with incomplete coverage return `INSUFFICIENT_EVIDENCE` and an `action_required` check run.
+  - **Verification (Hardening Pass 3)**:
+    - Assurance unit tests (7 files, 29 tests): **29/29 PASS**.
+    - `npm run lint`: **PASS**.
+    - `npm run typecheck`, `npm run build`, `npm run build:managed`: **PASS**.
+    - `npm run test:integration` (including `assurance-hardening-pass3.test.ts`): **26/26 files, 161/161 tests PASS**.
+    - Complete unit suite (`npm run test:unit`): **36/40 files passed, 4 failed** (291 passed, 5 failed, 3 skipped / 299 total). All 5 failures are pre-existing Windows-host symlink/dependency-cache/pnpm issues (0 regressions in any assurance or backend code):
+      1. `tests/unit/cli-mcp.test.ts` > `dependency cache > installs a lockfile's dependencies once and reuses them at other commits`
+      2. `tests/unit/cli-setup.test.ts` > `traceyard setup > sets up the pnpm workspace from #83 and reaches exact-commit verified-fix evidence` (also failed in Stage 0 baseline)
+      3. `tests/unit/cli.test.ts` > `dependencies at an exact commit > links the clone's node_modules when the lockfile matches, and cleanup never deletes them`
+      4. `tests/unit/local-evidence.test.ts` > `working-tree snapshots > hashes generated dependency symlinks without following them` (also failed in Stage 0 baseline)
+      5. `tests/unit/local-evidence.test.ts` > `working-tree snapshots > preserves unusual names and safely fingerprints dangling links` (also failed in Stage 0 baseline)
 
 ### Known Remaining Items (Future Iterations)
 - **Additional contract adapters**: `asyncapi`, `protobuf`, `graphql`, `db_schema`, and `db_migration` adapters currently return `unsupported_feature` (fail-closed) through the extensible adapter registry in `packages/core/src/contract-compatibility.mjs`.

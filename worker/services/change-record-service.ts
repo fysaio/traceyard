@@ -766,6 +766,137 @@ export async function grantAuthorizedException(
   return nextRecord;
 }
 
+export async function verifyCombinedChangeRecord(
+  db: D1Database,
+  workspaceId: string,
+  repositoryOrProjectId: string,
+  mergeGroupCommit: string,
+): Promise<{ verified: boolean; assessmentId: string | null; reason: string }> {
+  const row = await db
+    .prepare(
+      `SELECT assessment_id, project_id, superseded_by_assessment_id, record_json
+       FROM change_records
+       WHERE workspace_id=? AND (project_id=? OR repository_id=?) AND candidate_commit=?
+       ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+    )
+    .bind(workspaceId, repositoryOrProjectId, repositoryOrProjectId, mergeGroupCommit)
+    .first<{
+      assessment_id: string;
+      project_id: string | null;
+      superseded_by_assessment_id: string | null;
+      record_json: string;
+    }>();
+
+  if (!row) {
+    return {
+      verified: false,
+      assessmentId: null,
+      reason: `No ChangeRecord found for combined commit ${mergeGroupCommit}.`,
+    };
+  }
+  if (row.superseded_by_assessment_id) {
+    return {
+      verified: false,
+      assessmentId: row.assessment_id,
+      reason: `Combined-revision assessment ${row.assessment_id} was superseded by ${row.superseded_by_assessment_id}.`,
+    };
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(row.record_json);
+  } catch {
+    return {
+      verified: false,
+      assessmentId: row.assessment_id,
+      reason: "Combined-revision ChangeRecord has malformed JSON.",
+    };
+  }
+
+  const parsed = changeRecordSchema.safeParse(parsedJson);
+  if (!parsed.success) {
+    return {
+      verified: false,
+      assessmentId: row.assessment_id,
+      reason: "Combined-revision ChangeRecord failed schema validation.",
+    };
+  }
+
+  const record = parsed.data;
+  if (
+    record.supersededByAssessmentId ||
+    record.changeSet.isProvisionalLocal ||
+    record.changeSet.headCommit !== mergeGroupCommit
+  ) {
+    return {
+      verified: false,
+      assessmentId: record.assessmentId,
+      reason: "Combined-revision ChangeRecord does not match exact non-provisional commit.",
+    };
+  }
+  if (record.obligations.length === 0) {
+    return {
+      verified: false,
+      assessmentId: record.assessmentId,
+      reason: "Combined-revision ChangeRecord has no compiled obligations.",
+    };
+  }
+
+  // Run stale invalidation against latest snapshot, contracts, and policy
+  const staleCheck = await checkAndInvalidateStaleAssessment(
+    db,
+    workspaceId,
+    record,
+    "composition_verifier",
+    row.project_id ?? undefined,
+  );
+  if (staleCheck.becameStale || staleCheck.record.obligations.some((o) => o.status === "STALE")) {
+    return {
+      verified: false,
+      assessmentId: record.assessmentId,
+      reason: `Combined-revision assessment is stale: ${staleCheck.staleReasons.join(" ") || "inputs changed."}`,
+    };
+  }
+
+  // Independently re-evaluate every obligation against attached EvidenceEnvelopes
+  const now = nowIso();
+  const reEvaluated: ProofObligation[] = staleCheck.record.obligations.map((obl) => {
+    const matchingEvidence = staleCheck.record.evidence.find(
+      (ev) => ev.binding?.obligationId === obl.obligationId,
+    );
+    if (!matchingEvidence) {
+      return { ...obl, status: "INSUFFICIENT_EVIDENCE" as const };
+    }
+    const evalRes = evaluateEvidenceForObligation({
+      obligation: obl,
+      evidence: matchingEvidence,
+      policy: staleCheck.record.policy,
+      now,
+    });
+    return { ...obl, status: evalRes.status };
+  });
+
+  const reDerivedOutcome = deriveAssuranceOutcome(
+    reEvaluated,
+    staleCheck.record.exceptions,
+    staleCheck.record.policy,
+    now,
+  );
+  if (reDerivedOutcome !== "SATISFIED") {
+    return {
+      verified: false,
+      assessmentId: record.assessmentId,
+      reason: `Combined-revision obligations re-evaluated to ${reDerivedOutcome}.`,
+    };
+  }
+
+  return {
+    verified: true,
+    assessmentId: record.assessmentId,
+    reason: "Combined-revision ChangeRecord verified.",
+  };
+}
+
 export async function assessAndSaveComposition(
   db: D1Database,
   workspaceId: string,
@@ -775,7 +906,6 @@ export async function assessAndSaveComposition(
     baseCommit?: string | null;
     snapshotId?: string;
     candidates: CompositionCandidate[];
-    combinedVerified?: boolean;
   },
 ): Promise<CompositionAssessment> {
   const snapshot = input.snapshotId
@@ -783,6 +913,13 @@ export async function assessAndSaveComposition(
     : null;
   const contracts = await listContracts(db, workspaceId);
   const now = nowIso();
+
+  const verification = await verifyCombinedChangeRecord(
+    db,
+    workspaceId,
+    input.repositoryId,
+    input.mergeGroupCommit,
+  );
 
   const assessment = compositionAssessmentSchema.parse(
     assessComposition({
@@ -793,7 +930,7 @@ export async function assessAndSaveComposition(
       candidates: input.candidates,
       baseContracts: contracts,
       snapshot,
-      combinedVerified: input.combinedVerified ?? false,
+      combinedVerified: verification.verified,
       createdAt: now,
     }),
   );
