@@ -43,7 +43,8 @@ Base commit on `origin/main`: `bdf55cf54e882148e936a080f2927c2043ce4842`
 - **Stage 3**: Cross-system impact engine implemented (`9655aa4`).
 - **Stage 4**: Assurance compiler and proof obligations implemented (`432d9f6`).
 - **Stage 5**: Validation adapters and evidence binding implemented (`2559f90`).
-- **Stage 6**: Change Record assurance cases implemented:
-  - Persistence & Service: `migrations/0028_change_records.sql`, `worker/services/change-record-service.ts` (`createChangeAssessment`, `submitEvidenceToAssessment`, `grantAuthorizedException`, `getRepositoryAssurancePolicy`, `setRepositoryAssurancePolicy`), `worker/api/routes/assessments.ts` (`/api/assessments`, `/api/assessments/:id`, `/api/assessments/:id/evidence`, `/api/assessments/:id/exceptions`, `/api/repositories/:id/assurance-policy`).
-  - Immutable history (`superseded_by_assessment_id`), strict evidence binding, agent vs maintainer exception/policy isolation.
-  - Tests: `tests/integration/change-records.test.ts` (1/1 covering End-to-End Acceptance Scenarios A, B, C, D, E). Next: Stage 7 (Composition assurance and merge queue).
+- **Stage 6**: Change Record assurance cases implemented (`f9f33fd`).
+- **Stage 7**: Composition assurance and merge queue implemented:
+  - Contracts & Core: `shared/contracts/composition.ts`, `packages/core/src/composition-engine.mjs` + `.d.mts` (`assessComposition` detecting overlapping contract modifications, provider-consumer incompatibilities, overlapping migrations, and enforcing `individualEvidenceReused: false`).
+  - Persistence & Webhooks: `migrations/0029_composition_and_merge_group.sql`, `POST /api/compositions/assess`, `GET /api/compositions/:id`, and `merge_group` webhook ingestion in `worker/api/routes/repositories.ts`.
+  - Tests: `tests/unit/composition-engine.test.ts` (3/3 including Scenario F), `tests/integration/merge-group.test.ts` (1/1). Next: Stage 8 (Policy and GitHub Check enforcement).

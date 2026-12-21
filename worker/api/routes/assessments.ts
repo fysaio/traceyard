@@ -3,14 +3,17 @@ import { z } from "zod";
 import { assurancePolicySchema } from "../../../shared/contracts/assurance";
 import { changeSetSchema } from "../../../shared/contracts/impact-analysis";
 import {
+  assessAndSaveComposition,
   createChangeAssessment,
   getChangeRecord,
+  getCompositionAssessment,
   getRepositoryAssurancePolicy,
   grantAuthorizedException,
   listChangeRecords,
   setRepositoryAssurancePolicy,
   submitEvidenceToAssessment,
 } from "../../services/change-record-service";
+import { compositionCandidateSchema } from "../../../shared/contracts/composition";
 import { parseWith, unauthorized } from "../errors";
 import { getRequestContext, readJsonBody, type AppEnv } from "../middleware";
 
@@ -124,6 +127,36 @@ export function assessmentRoutes() {
       body,
     );
     return c.json({ data: result, meta: { requestId: getRequestContext(c).requestId } });
+  });
+
+  routes.post("/compositions/assess", async (c) => {
+    const { workspaceId } = requireMaintainer(c);
+    const body = parseWith(
+      z
+        .object({
+          repositoryId: z.string().min(1).max(128),
+          mergeGroupCommit: z.string().regex(/^[a-f0-9]{40}$/),
+          baseCommit: z.string().regex(/^[a-f0-9]{40}$/).nullable().optional(),
+          snapshotId: z.string().regex(/^snap_[a-f0-9]{24}$/).optional(),
+          candidates: z.array(compositionCandidateSchema).min(1),
+          combinedVerified: z.boolean().optional(),
+        })
+        .strict(),
+      await readJsonBody(c),
+      "Invalid composition assessment request.",
+    );
+    const assessment = await assessAndSaveComposition(c.env.DB, workspaceId, body);
+    return c.json({ data: assessment, meta: { requestId: getRequestContext(c).requestId } }, 201);
+  });
+
+  routes.get("/compositions/:compositionId", async (c) => {
+    const { workspaceId } = requireMaintainer(c);
+    const assessment = await getCompositionAssessment(
+      c.env.DB,
+      workspaceId,
+      c.req.param("compositionId"),
+    );
+    return c.json({ data: assessment, meta: { requestId: getRequestContext(c).requestId } });
   });
 
   return routes;

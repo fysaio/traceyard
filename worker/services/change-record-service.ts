@@ -17,6 +17,12 @@ import {
 } from "../../packages/core/src/assurance-compiler.mjs";
 import { analyzeCrossSystemImpact } from "../../packages/core/src/impact-engine.mjs";
 import { evaluateEvidenceForObligation } from "../../packages/core/src/validation-adapters.mjs";
+import { assessComposition } from "../../packages/core/src/composition-engine.mjs";
+import {
+  compositionAssessmentSchema,
+  type CompositionAssessment,
+  type CompositionCandidate,
+} from "../../shared/contracts/composition";
 import { getSystemSnapshot } from "./system-graph-service";
 import { listContracts, type ActorKind } from "./contract-registry-service";
 import type { EngineeringContractRecord } from "../../shared/contracts/contracts-registry";
@@ -497,4 +503,75 @@ export async function grantAuthorizedException(
   ]);
 
   return nextRecord;
+}
+
+export async function assessAndSaveComposition(
+  db: D1Database,
+  workspaceId: string,
+  input: {
+    repositoryId: string;
+    mergeGroupCommit: string;
+    baseCommit?: string | null;
+    snapshotId?: string;
+    candidates: CompositionCandidate[];
+    combinedVerified?: boolean;
+  },
+): Promise<CompositionAssessment> {
+  const snapshot = input.snapshotId
+    ? await getSystemSnapshot(db, workspaceId, input.snapshotId)
+    : null;
+  const contracts = await listContracts(db, workspaceId);
+  const now = nowIso();
+
+  const assessment = compositionAssessmentSchema.parse(
+    assessComposition({
+      workspaceId,
+      repositoryId: input.repositoryId,
+      mergeGroupCommit: input.mergeGroupCommit,
+      baseCommit: input.baseCommit ?? null,
+      candidates: input.candidates,
+      baseContracts: contracts,
+      snapshot,
+      combinedVerified: input.combinedVerified ?? false,
+      createdAt: now,
+    }),
+  );
+
+  await db
+    .prepare(
+      `INSERT INTO composition_assessments(
+        composition_id, workspace_id, repository_id, merge_group_commit, base_commit, outcome, assessment_json, created_at
+      ) VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT(workspace_id, composition_id) DO UPDATE SET
+        outcome=excluded.outcome,
+        assessment_json=excluded.assessment_json`,
+    )
+    .bind(
+      assessment.compositionId,
+      workspaceId,
+      assessment.repositoryId,
+      assessment.mergeGroupCommit,
+      assessment.baseCommit ?? null,
+      assessment.outcome,
+      JSON.stringify(assessment),
+      now,
+    )
+    .run();
+
+  return assessment;
+}
+
+export async function getCompositionAssessment(
+  db: D1Database,
+  workspaceId: string,
+  compositionId: string,
+): Promise<CompositionAssessment> {
+  const row = await db
+    .prepare(
+      "SELECT assessment_json FROM composition_assessments WHERE workspace_id=? AND composition_id=?",
+    )
+    .bind(workspaceId, compositionId)
+    .first<{ assessment_json: string }>();
+  if (!row) throw notFound("Composition assessment not found.");
+  return JSON.parse(row.assessment_json) as CompositionAssessment;
 }

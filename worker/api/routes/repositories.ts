@@ -72,7 +72,29 @@ export function createRepositoryRoutes(fetcher: typeof fetch = fetch) {
           head_repository: { id: number };
           conclusion: string | null;
         };
+        merge_group?: {
+          head_sha: string;
+          base_sha?: string;
+          head_ref?: string;
+        };
       };
+    if (event === "merge_group" && b.repository && b.merge_group && /^[a-f0-9]{40}$/.test(b.merge_group.head_sha)) {
+      await c.env.DB.prepare(
+        `INSERT INTO merge_group_events(event_id, repository_id, head_sha, base_sha, head_ref, action, status, created_at)
+         VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING`,
+      )
+        .bind(
+          randomId("mge"),
+          b.repository.id,
+          b.merge_group.head_sha,
+          b.merge_group.base_sha ?? null,
+          b.merge_group.head_ref ?? null,
+          b.action ?? "checks_requested",
+          b.action === "destroyed" ? "CANCELLED" : "QUEUED",
+          nowIso(),
+        )
+        .run();
+    }
     if (event === "push" && b.repository && !b.deleted && /^[a-f0-9]{40}$/.test(b.after ?? "")) {
       const repo = await c.env.DB.prepare(
         "SELECT r.* FROM project_repositories r JOIN github_installations g ON g.id=r.installation_id WHERE r.repository_id=? AND g.suspended=0",
