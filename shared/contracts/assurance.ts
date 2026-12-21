@@ -79,9 +79,16 @@ export const proofObligationSchema = z
     expectedEvidence: z
       .object({
         adapter: z.string().min(1).max(128),
+        adapterVersion: z.string().min(1).max(64),
         requiredScope: evidenceScopeSchema,
         minimumTrust: evidenceSourceSchema,
-        inputFingerprint: digest.optional(),
+        inputFingerprint: digest,
+        contractVersionId: z
+          .string()
+          .regex(/^ctrv_[a-f0-9]{24}$/)
+          .nullable()
+          .optional(),
+        contractContentFingerprint: digest.nullable().optional(),
       })
       .strict(),
     candidateCommit: commitSha.nullable(),

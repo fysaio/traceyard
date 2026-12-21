@@ -96,6 +96,7 @@ export async function publishAssuranceGitHubCheck(
     workspaceId,
     loaded,
     "github_check_publisher",
+    projectId,
   );
   if (becameStale || record.obligations.some((o) => o.status === "STALE")) {
     throw conflict(

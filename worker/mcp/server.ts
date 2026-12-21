@@ -22,7 +22,8 @@ import { createVerification, getVerification } from "../services/verification-se
 import { getRecording } from "../services/recording-service";
 import { getSystemSnapshot, queryPersistedSystemGraph } from "../services/system-graph-service";
 import { getContract, listContracts, registerContract } from "../services/contract-registry-service";
-import { createChangeAssessment, getChangeRecord } from "../services/change-record-service";
+import { createChangeAssessment, getChangeRecord, submitEvidenceToAssessment } from "../services/change-record-service";
+import { OPENAPI_COMPATIBILITY_ADAPTER } from "../../packages/core/src/validation-adapters.mjs";
 import { graphQuerySchema } from "../../shared/contracts/system-graph";
 import { contractTypeSchema } from "../../shared/contracts/contracts-registry";
 import { changeSetSchema } from "../../shared/contracts/impact-analysis";
@@ -825,6 +826,111 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
         args.projectId,
       )(),
   );
+  server.registerTool(
+    "request_validation",
+    {
+      description:
+        "Execute a supported deterministic validation (e.g. OpenAPI compatibility) for an obligation on a Change Record and submit the resulting HOSTED_UNATTESTED evidence.",
+      inputSchema: {
+        projectId: projectSelection,
+        assessmentId: z.string().regex(/^asmt_[a-f0-9]{24}$/),
+        obligationId: z.string().regex(/^obl_[a-f0-9]{24}$/),
+        candidateSpec: z.unknown().optional(),
+        outputChars: budget,
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args) =>
+      guard(
+        "investigations:run",
+        async (selected) => {
+          const record = await getChangeRecord(
+            c.env.DB,
+            selected.userId,
+            args.assessmentId,
+            selected.projectId,
+          );
+          const obligation = record.obligations.find((o) => o.obligationId === args.obligationId);
+          if (!obligation) {
+            throw notFound("Obligation not found in this assessment.");
+          }
+          if (obligation.validationType !== "contract_compatibility") {
+            return {
+              ...result({
+                status: "UNSUPPORTED_VALIDATION",
+                summary: `Validation type "${obligation.validationType}" requires an external runner or supervisor.`,
+                obligationId: obligation.obligationId,
+                expectedEvidence: obligation.expectedEvidence,
+              }),
+              isError: true,
+            };
+          }
+          const detail = await getContract(
+            c.env.DB,
+            selected.userId,
+            obligation.requirementRef,
+            selected.projectId,
+          );
+          const baseVerId = detail.contract.approvedVersionId ?? detail.contract.latestVersionId;
+          const verRow = await c.env.DB.prepare(
+            "SELECT raw_spec_json FROM contract_versions WHERE workspace_id=? AND version_id=?",
+          )
+            .bind(selected.userId, baseVerId)
+            .first<{ raw_spec_json: string }>();
+          if (!verRow) throw notFound("Base contract specification not found.");
+
+          const baseSpec = JSON.parse(verRow.raw_spec_json);
+          const candidateSpec = args.candidateSpec ?? baseSpec;
+          const { assessment: compat, envelope } = OPENAPI_COMPATIBILITY_ADAPTER.execute({
+            obligation,
+            baseSpec,
+            candidateSpec,
+            compatibilityPolicy: detail.contract.policy,
+            repositoryId: record.repositoryId,
+            runId: `mcp_${args.assessmentId.slice(5, 17)}`,
+            requestId: `req_${args.obligationId.slice(4, 16)}`,
+            source: "HOSTED_UNATTESTED",
+          });
+
+          const submitted = await submitEvidenceToAssessment(
+            c.env.DB,
+            selected.userId,
+            args.assessmentId,
+            `agent:${selected.grantId}`,
+            envelope,
+            args.obligationId,
+            { trustedSupervisor: false, projectId: selected.projectId },
+          );
+          const updatedObl = submitted.record.obligations.find(
+            (o) => o.obligationId === args.obligationId,
+          );
+          const unresolved = submitted.record.obligations.filter(
+            (o) => !["SATISFIED", "WAIVED_BY_AUTHORIZED_EXCEPTION"].includes(o.status),
+          );
+
+          return result(
+            {
+              status: updatedObl?.status ?? submitted.record.outcome,
+              summary: `Validation ${compat.outcome}: obligation ${args.obligationId} is ${updatedObl?.status}; assessment outcome is ${submitted.record.outcome}.`,
+              assessmentId: submitted.record.assessmentId,
+              outcome: submitted.record.outcome,
+              obligationStatus: updatedObl?.status,
+              evaluation: submitted.evaluations[0],
+              compatibilityOutcome: compat.outcome,
+              findings: compat.findings.slice(0, 15),
+              unresolvedObligationIds: unresolved.map((o) => o.obligationId),
+            },
+            args.outputChars,
+          );
+        },
+        args.projectId,
+      )(),
+  );
   return server;
 }
 export async function handleMcp(c: Context<AppEnv>) {
@@ -891,6 +997,7 @@ export async function handleMcp(c: Context<AppEnv>) {
     (wire.params?.name === "verify" ||
       wire.params?.name === "assess_change" ||
       wire.params?.name === "propose_contract" ||
+      wire.params?.name === "request_validation" ||
       (wire.params?.name === "investigate" &&
         ["execute", "replay"].includes(wire.params.arguments?.mode ?? "analyze")))
       ? "investigations:run"

@@ -50,7 +50,7 @@ export async function registerContract(
     );
   }
 
-  const stableKey = `${workspaceId}:${input.contractType}:${input.repositoryId ?? "ws"}:${input.sourcePath ?? input.name}`;
+  const stableKey = `${workspaceId}:${projectId ?? "ws"}:${input.contractType}:${input.repositoryId ?? "ws"}:${input.sourcePath ?? input.name}`;
   const contractId = `ctr_${(await sha256Hex(stableKey)).slice(0, 24)}`;
   const policy: CompatibilityPolicy = compatibilityPolicySchema.parse({
     ...DEFAULT_COMPATIBILITY_POLICY,
@@ -58,25 +58,47 @@ export async function registerContract(
   });
   const now = nowIso();
 
-  const existingContract = await db
-    .prepare("SELECT * FROM engineering_contracts WHERE workspace_id=? AND contract_id=?")
-    .bind(workspaceId, contractId)
-    .first<{
-      contract_id: string;
-      workspace_id: string;
-      name: string;
-      contract_type: EngineeringContractRecord["contractType"];
-      format: string;
-      repository_id: string | null;
-      source_path: string | null;
-      owner_identity: string | null;
-      approval_status: ContractApprovalStatus;
-      approved_version_id: string | null;
-      policy_json: string;
-      latest_version_id: string;
-      created_at: string;
-      updated_at: string;
-    }>();
+  const existingContract = projectId
+    ? await db
+        .prepare(
+          "SELECT * FROM engineering_contracts WHERE workspace_id=? AND contract_id=? AND project_id=?",
+        )
+        .bind(workspaceId, contractId, projectId)
+        .first<{
+          contract_id: string;
+          workspace_id: string;
+          name: string;
+          contract_type: EngineeringContractRecord["contractType"];
+          format: string;
+          repository_id: string | null;
+          source_path: string | null;
+          owner_identity: string | null;
+          approval_status: ContractApprovalStatus;
+          approved_version_id: string | null;
+          policy_json: string;
+          latest_version_id: string;
+          created_at: string;
+          updated_at: string;
+        }>()
+    : await db
+        .prepare("SELECT * FROM engineering_contracts WHERE workspace_id=? AND contract_id=?")
+        .bind(workspaceId, contractId)
+        .first<{
+          contract_id: string;
+          workspace_id: string;
+          name: string;
+          contract_type: EngineeringContractRecord["contractType"];
+          format: string;
+          repository_id: string | null;
+          source_path: string | null;
+          owner_identity: string | null;
+          approval_status: ContractApprovalStatus;
+          approved_version_id: string | null;
+          policy_json: string;
+          latest_version_id: string;
+          created_at: string;
+          updated_at: string;
+        }>();
 
   if (existingContract) {
     const matchingVersion = await db
@@ -161,9 +183,9 @@ export async function registerContract(
         ),
       db
         .prepare(
-          "UPDATE engineering_contracts SET latest_version_id=?, approval_status=?, updated_at=? WHERE workspace_id=? AND contract_id=?",
+          "UPDATE engineering_contracts SET latest_version_id=?, approval_status=?, updated_at=? WHERE workspace_id=? AND contract_id=? AND (? IS NULL OR project_id=?)",
         )
-        .bind(versionId, nextStatus, now, workspaceId, contractId),
+        .bind(versionId, nextStatus, now, workspaceId, contractId, projectId ?? null, projectId ?? null),
     ]);
 
     return {
@@ -448,6 +470,7 @@ export async function transitionContractApproval(
   actorIdentity: string,
   actorKind: ActorKind,
   input: ContractApprovalTransition,
+  projectId?: string,
 ): Promise<EngineeringContractRecord> {
   if (
     actorKind === "agent" &&
@@ -459,7 +482,7 @@ export async function transitionContractApproval(
     );
   }
 
-  const { contract, versions } = await getContract(db, workspaceId, contractId);
+  const { contract, versions } = await getContract(db, workspaceId, contractId, projectId);
   const versionId = input.versionId ?? contract.latestVersionId;
   if (!versions.some((v) => v.versionId === versionId)) {
     throw badRequest(
@@ -498,7 +521,7 @@ export async function transitionContractApproval(
       ),
     db
       .prepare(
-        "UPDATE engineering_contracts SET approval_status=?, approved_version_id=?, owner_identity=COALESCE(owner_identity, ?), updated_at=? WHERE workspace_id=? AND contract_id=?",
+        "UPDATE engineering_contracts SET approval_status=?, approved_version_id=?, owner_identity=COALESCE(owner_identity, ?), updated_at=? WHERE workspace_id=? AND contract_id=? AND (? IS NULL OR project_id=?)",
       )
       .bind(
         input.toStatus,
@@ -507,6 +530,8 @@ export async function transitionContractApproval(
         now,
         workspaceId,
         contractId,
+        projectId ?? null,
+        projectId ?? null,
       ),
   ]);
 
@@ -528,9 +553,15 @@ export async function assessRegisteredContractCompatibility(
     candidateVersionId?: string;
     candidateSpec?: unknown;
     policy?: Partial<CompatibilityPolicy>;
+    projectId?: string;
   },
 ): Promise<CompatibilityAssessment> {
-  const { contract, versions } = await getContract(db, workspaceId, contractId);
+  const { contract, versions } = await getContract(
+    db,
+    workspaceId,
+    contractId,
+    options.projectId,
+  );
   const baseVersion = options.baseVersionId
     ? versions.find((v) => v.versionId === options.baseVersionId)
     : versions[0];

@@ -245,7 +245,7 @@ describe("Change Record assurance lifecycle and acceptance scenarios A-E", () =>
         snapshotId: cObl.snapshotId,
         contractVersionId: null,
         adapter: cObl.expectedEvidence.adapter,
-        adapterVersion: "consumer/1.0.0",
+        adapterVersion: cObl.expectedEvidence.adapterVersion,
       };
       await app.request(
         `${ORIGIN}/api/assessments/${asmtA.assessmentId}/evidence`,

@@ -89,7 +89,7 @@ describe("composition API and merge_group webhook", () => {
     const row = await env.DB.prepare(
       "SELECT status, head_sha FROM merge_group_events WHERE repository_id=777123",
     ).first<{ status: string; head_sha: string }>();
-    expect(row?.status).toBe("QUEUED");
+    expect(row?.status).toBe("BLOCKED");
     expect(row?.head_sha).toBe("b".repeat(40));
   });
 });

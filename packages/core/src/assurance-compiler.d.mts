@@ -11,6 +11,18 @@ export const ASSURANCE_COMPILER_VERSION: string;
 export const DEFAULT_ASSURANCE_POLICY: AssurancePolicy;
 
 export function policyFingerprintFor(policy?: Partial<AssurancePolicy>): string;
+export function obligationInputFingerprintFor(input: {
+  obligationId: string;
+  snapshotId: string;
+  candidateCommit?: string | null;
+  worktreeFingerprint?: string | null;
+  requirementRef: string;
+  requirementVersion: string;
+  contractContentFingerprint?: string | null;
+  applicableEntityId: string;
+  validationType: ProofObligation["validationType"];
+  policyFingerprint: string;
+}): string;
 export function obligationIdFor(
   assessmentId: string,
   requirementRef: string,

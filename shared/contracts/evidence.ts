@@ -108,8 +108,9 @@ export const evidenceEnvelopeSchema = z
           .regex(/^ctrv_[a-f0-9]{24}$/)
           .nullable()
           .optional(),
+        contractContentFingerprint: fingerprint.nullable().optional(),
         adapter: z.string().min(1).max(128),
-        adapterVersion: z.string().min(1).max(64).optional(),
+        adapterVersion: z.string().min(1).max(64),
       })
       .strict()
       .optional(),

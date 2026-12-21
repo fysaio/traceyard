@@ -96,7 +96,7 @@ export function evaluateEvidenceForObligation({
   }
 
   if (
-    obligation.expectedEvidence?.inputFingerprint &&
+    !obligation.expectedEvidence?.inputFingerprint ||
     evidence.revision?.inputFingerprint !== obligation.expectedEvidence.inputFingerprint
   ) {
     return {
@@ -108,7 +108,7 @@ export function evaluateEvidenceForObligation({
     };
   }
 
-  // 3. Obligation-specific binding: obligationId, snapshotId, adapter, contractVersionId
+  // 3. Obligation-specific binding: obligationId, snapshotId, adapter, adapterVersion, contractVersionId, contractContentFingerprint
   const binding = evidence.binding;
   if (!binding) {
     return {
@@ -138,28 +138,51 @@ export function evaluateEvidenceForObligation({
     };
   }
   if (
-    obligation.expectedEvidence?.adapter &&
+    !obligation.expectedEvidence?.adapter ||
     binding.adapter !== obligation.expectedEvidence.adapter
   ) {
     return {
       obligationId: obligation.obligationId,
       accepted: false,
       status: "INSUFFICIENT_EVIDENCE",
-      reason: `Evidence adapter "${binding.adapter}" does not match required adapter "${obligation.expectedEvidence.adapter}".`,
+      reason: `Evidence adapter "${binding.adapter}" does not match required adapter "${obligation.expectedEvidence?.adapter}".`,
       evidenceId: evidence.evidenceId,
     };
   }
   if (
-    obligation.requirementType === "contract" &&
-    binding.contractVersionId !== obligation.requirementVersion
+    !obligation.expectedEvidence?.adapterVersion ||
+    binding.adapterVersion !== obligation.expectedEvidence.adapterVersion
   ) {
     return {
       obligationId: obligation.obligationId,
       accepted: false,
       status: "INSUFFICIENT_EVIDENCE",
-      reason: `Evidence contract version (${binding.contractVersionId ?? "none"}) does not match required version (${obligation.requirementVersion}).`,
+      reason: `Evidence adapter version "${binding.adapterVersion}" does not match required adapter version "${obligation.expectedEvidence?.adapterVersion}".`,
       evidenceId: evidence.evidenceId,
     };
+  }
+  if (obligation.requirementType === "contract") {
+    if (binding.contractVersionId !== obligation.requirementVersion) {
+      return {
+        obligationId: obligation.obligationId,
+        accepted: false,
+        status: "INSUFFICIENT_EVIDENCE",
+        reason: `Evidence contract version (${binding.contractVersionId ?? "none"}) does not match required version (${obligation.requirementVersion}).`,
+        evidenceId: evidence.evidenceId,
+      };
+    }
+    if (
+      obligation.expectedEvidence?.contractContentFingerprint &&
+      binding.contractContentFingerprint !== obligation.expectedEvidence.contractContentFingerprint
+    ) {
+      return {
+        obligationId: obligation.obligationId,
+        accepted: false,
+        status: "INSUFFICIENT_EVIDENCE",
+        reason: "Evidence contract content fingerprint does not match expected contract version.",
+        evidenceId: evidence.evidenceId,
+      };
+    }
   }
 
   // 4. Required scope enforcement
@@ -270,15 +293,17 @@ export const OPENAPI_COMPATIBILITY_ADAPTER = {
     now = new Date().toISOString(),
   }) {
     const assessment = compareOpenApiSpecs(baseSpec, candidateSpec, compatibilityPolicy);
-    const inputFingerprint = sha256(
-      canonicalJson({
-        obligationId: obligation.obligationId,
-        snapshotId: obligation.snapshotId,
-        baseFingerprint: assessment.baseFingerprint,
-        candidateFingerprint: assessment.candidateFingerprint,
-        adapterVersion: COMPATIBILITY_ENGINE_VERSION,
-      }),
-    );
+    const inputFingerprint =
+      obligation.expectedEvidence?.inputFingerprint ??
+      sha256(
+        canonicalJson({
+          obligationId: obligation.obligationId,
+          snapshotId: obligation.snapshotId,
+          baseFingerprint: assessment.baseFingerprint,
+          candidateFingerprint: assessment.candidateFingerprint,
+          adapterVersion: COMPATIBILITY_ENGINE_VERSION,
+        }),
+      );
     const environmentFingerprint = sha256(
       canonicalJson({ adapter: "openapi_compatibility", version: COMPATIBILITY_ENGINE_VERSION }),
     );
@@ -314,6 +339,8 @@ export const OPENAPI_COMPATIBILITY_ADAPTER = {
           /^ctrv_[a-f0-9]{24}$/.test(obligation.requirementVersion)
             ? obligation.requirementVersion
             : null,
+        contractContentFingerprint:
+          obligation.expectedEvidence?.contractContentFingerprint ?? assessment.baseFingerprint ?? null,
         adapter: "openapi_compatibility",
         adapterVersion: COMPATIBILITY_ENGINE_VERSION,
       },

@@ -131,9 +131,12 @@ describe("assurance hardening (adversarial suite)", () => {
       validationType: "contract_compatibility" as const,
       expectedEvidence: {
         adapter: "openapi_compatibility",
+        adapterVersion: "compat/1.0.0",
         requiredScope: "AFFECTED" as const,
         minimumTrust: "HOSTED_ATTESTED" as const,
         inputFingerprint: "a".repeat(64),
+        contractVersionId: "ctrv_" + "4".repeat(24),
+        contractContentFingerprint: "b".repeat(64),
       },
       candidateCommit: "1".repeat(40),
       worktreeFingerprint: null,
@@ -167,7 +170,10 @@ describe("assurance hardening (adversarial suite)", () => {
     expect(
       evaluateEvidenceForObligation({
         obligation: obl,
-        evidence: envelope,
+        evidence: {
+          ...envelope,
+          revision: { ...envelope.revision, inputFingerprint: "9".repeat(64) },
+        },
       }).reason,
     ).toMatch(/input fingerprint/);
 
@@ -190,6 +196,28 @@ describe("assurance hardening (adversarial suite)", () => {
         },
       }).reason,
     ).toMatch(/adapter/);
+
+    // Wrong adapterVersion -> rejected
+    expect(
+      evaluateEvidenceForObligation({
+        obligation: { ...obl, expectedEvidence: { ...obl.expectedEvidence, requiredScope: "FOCUSED" } },
+        evidence: {
+          ...withInput,
+          binding: { ...withInput.binding!, adapterVersion: "compat/9.9.9" },
+        },
+      }).reason,
+    ).toMatch(/adapter version/);
+
+    // Wrong contractContentFingerprint -> rejected
+    expect(
+      evaluateEvidenceForObligation({
+        obligation: { ...obl, expectedEvidence: { ...obl.expectedEvidence, requiredScope: "FOCUSED" } },
+        evidence: {
+          ...withInput,
+          binding: { ...withInput.binding!, contractContentFingerprint: "c".repeat(64) },
+        },
+      }).reason,
+    ).toMatch(/contract content fingerprint/);
 
     // Wrong contractVersionId -> rejected
     expect(
@@ -633,17 +661,9 @@ describe("assurance hardening (adversarial suite)", () => {
     expect(whRes.status).toBe(200);
 
     const mgRow = await env.DB.prepare(
-      "SELECT status, composition_id FROM merge_group_events WHERE repository_id=991001",
-    ).first<{ status: string; composition_id: string | null }>();
-    expect(mgRow?.status).toBe("ASSESSED");
-    expect(mgRow?.composition_id).toMatch(/^comp_[a-f0-9]{24}$/);
-
-    const compRow = await env.DB.prepare(
-      "SELECT outcome, assessment_json FROM composition_assessments WHERE workspace_id=? AND composition_id=?",
-    )
-      .bind(user.userId, mgRow!.composition_id)
-      .first<{ outcome: string; assessment_json: string }>();
-    expect(compRow?.outcome).toBe("INSUFFICIENT_EVIDENCE");
-    expect(JSON.parse(compRow!.assessment_json).individualEvidenceReused).toBe(false);
+      "SELECT status, outcome FROM merge_group_events WHERE repository_id=991001",
+    ).first<{ status: string; outcome: string | null }>();
+    expect(mgRow?.status).toBe("BLOCKED");
+    expect(mgRow?.outcome).toBe("INSUFFICIENT_EVIDENCE");
   });
 });

@@ -31,7 +31,53 @@ export function policyFingerprintFor(policy) {
   return sha256(canonicalJson({ ...DEFAULT_ASSURANCE_POLICY, ...(policy ?? {}) }));
 }
 
-export function obligationIdFor(assessmentId, requirementRef, requirementVersion, applicableEntityId, validationType) {
+export function obligationInputFingerprintFor({
+  obligationId,
+  snapshotId,
+  candidateCommit,
+  worktreeFingerprint,
+  requirementRef,
+  requirementVersion,
+  contractContentFingerprint = null,
+  applicableEntityId,
+  validationType,
+  policyFingerprint,
+}) {
+  return sha256(
+    canonicalJson({
+      obligationId,
+      snapshotId,
+      candidateCommit: candidateCommit ?? null,
+      worktreeFingerprint: worktreeFingerprint ?? null,
+      requirementRef,
+      requirementVersion,
+      contractContentFingerprint: contractContentFingerprint ?? null,
+      applicableEntityId,
+      validationType,
+      policyFingerprint,
+    }),
+  );
+}
+
+const ADAPTER_VERSIONS = {
+  openapi_compatibility: "compat/1.0.0",
+  json_schema_compatibility: "compat/1.0.0",
+  consumer_contract_validation: "consumer/1.0.0",
+  coverage_gate: "coverage/1.0.0",
+  test_runner: "runner/1.0.0",
+};
+
+function adapterVersionFor(adapter) {
+  return ADAPTER_VERSIONS[adapter] ?? "adapter/1.0.0";
+}
+
+export function obligationIdFor(
+  assessmentId,
+  requirementRef,
+  requirementVersion,
+  applicableEntityId,
+  validationType,
+) {
   return `obl_${sha256(
     canonicalJson({
       assessmentId,
@@ -93,6 +139,21 @@ export function compileProofObligations({
       "contract_compatibility",
     );
     contractObligationIds.set(contractId, oblId);
+    const adapter = `${contract?.contractType ?? "openapi"}_compatibility`;
+    const contractVersionId = /^ctrv_[a-f0-9]{24}$/.test(reqVersion) ? reqVersion : null;
+    const contractContentFingerprint = contract?.contentFingerprint ?? null;
+    const inputFingerprint = obligationInputFingerprintFor({
+      obligationId: oblId,
+      snapshotId,
+      candidateCommit,
+      worktreeFingerprint,
+      requirementRef: contractId,
+      requirementVersion: reqVersion,
+      contractContentFingerprint,
+      applicableEntityId,
+      validationType: "contract_compatibility",
+      policyFingerprint,
+    });
 
     addObligation({
       obligationId: oblId,
@@ -106,9 +167,13 @@ export function compileProofObligations({
       reason: `Contract "${applicableEntityName}" is in the impact closure of the change.`,
       validationType: "contract_compatibility",
       expectedEvidence: {
-        adapter: `${contract?.contractType ?? "openapi"}_compatibility`,
+        adapter,
+        adapterVersion: adapterVersionFor(adapter),
         requiredScope: "FOCUSED",
         minimumTrust: policy.minimumTrustForMerge,
+        inputFingerprint,
+        contractVersionId,
+        contractContentFingerprint,
       },
       candidateCommit,
       worktreeFingerprint,
@@ -156,6 +221,17 @@ export function compileProofObligations({
         finding.affectedEntityId,
         "consumer_impact_check",
       );
+      const inputFingerprint = obligationInputFingerprintFor({
+        obligationId: oblId,
+        snapshotId,
+        candidateCommit,
+        worktreeFingerprint,
+        requirementRef: reqRef,
+        requirementVersion: snapshotId,
+        applicableEntityId: finding.affectedEntityId,
+        validationType: "consumer_impact_check",
+        policyFingerprint,
+      });
 
       addObligation({
         obligationId: oblId,
@@ -170,8 +246,10 @@ export function compileProofObligations({
         validationType: "consumer_impact_check",
         expectedEvidence: {
           adapter: "consumer_contract_validation",
+          adapterVersion: adapterVersionFor("consumer_contract_validation"),
           requiredScope: "FOCUSED",
           minimumTrust: policy.minimumTrustForMerge,
+          inputFingerprint,
         },
         candidateCommit,
         worktreeFingerprint,
@@ -194,6 +272,18 @@ export function compileProofObligations({
       check.id,
       "test_execution",
     );
+    const adapter = check.invocation?.runner ?? "test_runner";
+    const inputFingerprint = obligationInputFingerprintFor({
+      obligationId: oblId,
+      snapshotId,
+      candidateCommit,
+      worktreeFingerprint,
+      requirementRef: check.target,
+      requirementVersion: snapshotId,
+      applicableEntityId: check.id,
+      validationType: "test_execution",
+      policyFingerprint,
+    });
     addObligation({
       obligationId: oblId,
       assessmentId,
@@ -206,9 +296,11 @@ export function compileProofObligations({
       reason: check.reason,
       validationType: "test_execution",
       expectedEvidence: {
-        adapter: check.invocation?.runner ?? "test_runner",
+        adapter,
+        adapterVersion: adapterVersionFor(adapter),
         requiredScope: "FOCUSED",
         minimumTrust: policy.minimumTrustForMerge,
+        inputFingerprint,
       },
       candidateCommit,
       worktreeFingerprint,
@@ -247,8 +339,20 @@ export function compileProofObligations({
       validationType: "coverage_completeness",
       expectedEvidence: {
         adapter: "coverage_gate",
+        adapterVersion: adapterVersionFor("coverage_gate"),
         requiredScope: "AFFECTED",
         minimumTrust: policy.minimumTrustForMerge,
+        inputFingerprint: obligationInputFingerprintFor({
+          obligationId: oblId,
+          snapshotId,
+          candidateCommit,
+          worktreeFingerprint,
+          requirementRef: "coverage:unmapped_changes",
+          requirementVersion: snapshotId,
+          applicableEntityId: "workspace",
+          validationType: "coverage_completeness",
+          policyFingerprint,
+        }),
       },
       candidateCommit,
       worktreeFingerprint,
@@ -285,8 +389,20 @@ export function compileProofObligations({
       validationType: "coverage_completeness",
       expectedEvidence: {
         adapter: "coverage_gate",
+        adapterVersion: adapterVersionFor("coverage_gate"),
         requiredScope: "AFFECTED",
         minimumTrust: policy.minimumTrustForMerge,
+        inputFingerprint: obligationInputFingerprintFor({
+          obligationId: oblId,
+          snapshotId,
+          candidateCommit,
+          worktreeFingerprint,
+          requirementRef: "coverage:unresolved_dependencies",
+          requirementVersion: snapshotId,
+          applicableEntityId: "workspace",
+          validationType: "coverage_completeness",
+          policyFingerprint,
+        }),
       },
       candidateCommit,
       worktreeFingerprint,
@@ -320,8 +436,20 @@ export function compileProofObligations({
       validationType: "coverage_completeness",
       expectedEvidence: {
         adapter: "coverage_gate",
+        adapterVersion: adapterVersionFor("coverage_gate"),
         requiredScope: "AFFECTED",
         minimumTrust: policy.minimumTrustForMerge,
+        inputFingerprint: obligationInputFingerprintFor({
+          obligationId: oblId,
+          snapshotId,
+          candidateCommit,
+          worktreeFingerprint,
+          requirementRef: "coverage:inaccessible_consumers",
+          requirementVersion: snapshotId,
+          applicableEntityId: "workspace",
+          validationType: "coverage_completeness",
+          policyFingerprint,
+        }),
       },
       candidateCommit,
       worktreeFingerprint,
@@ -355,8 +483,20 @@ export function compileProofObligations({
       validationType: "coverage_completeness",
       expectedEvidence: {
         adapter: "coverage_gate",
+        adapterVersion: adapterVersionFor("coverage_gate"),
         requiredScope: "AFFECTED",
         minimumTrust: policy.minimumTrustForMerge,
+        inputFingerprint: obligationInputFingerprintFor({
+          obligationId: oblId,
+          snapshotId,
+          candidateCommit,
+          worktreeFingerprint,
+          requirementRef: "coverage:truncated_index",
+          requirementVersion: snapshotId,
+          applicableEntityId: "workspace",
+          validationType: "coverage_completeness",
+          policyFingerprint,
+        }),
       },
       candidateCommit,
       worktreeFingerprint,
@@ -390,8 +530,20 @@ export function compileProofObligations({
       validationType: "coverage_completeness",
       expectedEvidence: {
         adapter: "coverage_gate",
+        adapterVersion: adapterVersionFor("coverage_gate"),
         requiredScope: "AFFECTED",
         minimumTrust: policy.minimumTrustForMerge,
+        inputFingerprint: obligationInputFingerprintFor({
+          obligationId: oblId,
+          snapshotId,
+          candidateCommit,
+          worktreeFingerprint,
+          requirementRef: "coverage:unexamined_surfaces",
+          requirementVersion: snapshotId,
+          applicableEntityId: "workspace",
+          validationType: "coverage_completeness",
+          policyFingerprint,
+        }),
       },
       candidateCommit,
       worktreeFingerprint,

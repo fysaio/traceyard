@@ -3,7 +3,10 @@ import {
   OPENAPI_COMPATIBILITY_ADAPTER,
   evaluateEvidenceForObligation,
 } from "../../packages/core/src/validation-adapters.mjs";
-import { policyFingerprintFor } from "../../packages/core/src/assurance-compiler.mjs";
+import {
+  obligationInputFingerprintFor,
+  policyFingerprintFor,
+} from "../../packages/core/src/assurance-compiler.mjs";
 import { evidenceEnvelopeSchema } from "../../shared/contracts/evidence";
 import type { ProofObligation } from "../../shared/contracts/assurance";
 
@@ -12,25 +15,44 @@ describe("validation adapters and evidence binding", () => {
   const commitB = "2".repeat(40);
   const policyFp = policyFingerprintFor();
 
+  const oblId = "obl_" + "a".repeat(24);
+  const snapId = "snap_" + "f".repeat(24);
+  const ctrId = "ctr_" + "c".repeat(24);
+  const ctrvId = "ctrv_" + "d".repeat(24);
+  const entId = "ent_" + "e".repeat(24);
+
   const obligation: ProofObligation = {
-    obligationId: "obl_" + "a".repeat(24),
+    obligationId: oblId,
     assessmentId: "asmt_" + "b".repeat(24),
     requirementType: "contract",
-    requirementRef: "ctr_" + "c".repeat(24),
-    requirementVersion: "ctrv_" + "d".repeat(24),
-    applicableEntityId: "ent_" + "e".repeat(24),
+    requirementRef: ctrId,
+    requirementVersion: ctrvId,
+    applicableEntityId: entId,
     applicableEntityName: "Orders API",
     applicableRepositoryId: "repo_1",
     reason: "API contract changed",
     validationType: "contract_compatibility",
     expectedEvidence: {
       adapter: "openapi_compatibility",
+      adapterVersion: "compat/1.0.0",
       requiredScope: "FOCUSED",
       minimumTrust: "HOSTED_UNATTESTED",
+      inputFingerprint: obligationInputFingerprintFor({
+        obligationId: oblId,
+        snapshotId: snapId,
+        candidateCommit: commitA,
+        requirementRef: ctrId,
+        requirementVersion: ctrvId,
+        applicableEntityId: entId,
+        validationType: "contract_compatibility",
+        policyFingerprint: policyFp,
+      }),
+      contractVersionId: ctrvId,
+      contractContentFingerprint: null,
     },
     candidateCommit: commitA,
     worktreeFingerprint: null,
-    snapshotId: "snap_" + "f".repeat(24),
+    snapshotId: snapId,
     policyFingerprint: policyFp,
     dependsOn: [],
     status: "READY",

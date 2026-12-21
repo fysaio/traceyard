@@ -119,16 +119,7 @@ export async function createChangeAssessment(
     contracts,
   });
 
-  const obligations = compileProofObligations({
-    assessmentId,
-    impactResult,
-    contracts,
-    policy,
-    candidateCommit: changeSet.headCommit ?? null,
-    worktreeFingerprint: changeSet.worktreeFingerprint ?? null,
-  });
-
-  const outcome = deriveAssuranceOutcome(obligations, [], policy, now);
+  const contractFingerprints = new Map<string, string>();
   const contractVersions: ChangeRecord["contractVersions"] = [];
   for (const cid of impactResult.affectedContractIds as string[]) {
     const c = contracts.find((item: EngineeringContractRecord) => item.contractId === cid);
@@ -141,12 +132,29 @@ export async function createChangeAssessment(
       .bind(workspaceId, versionId)
       .first<{ content_fingerprint: string }>();
     if (!verRow) continue;
+    contractFingerprints.set(c.contractId, verRow.content_fingerprint);
     contractVersions.push({
       contractId: c.contractId,
       versionId,
       contentFingerprint: verRow.content_fingerprint,
     });
   }
+
+  const enrichedContracts = contracts.map((c) => ({
+    ...c,
+    contentFingerprint: contractFingerprints.get(c.contractId) ?? null,
+  }));
+
+  const obligations = compileProofObligations({
+    assessmentId,
+    impactResult,
+    contracts: enrichedContracts,
+    policy,
+    candidateCommit: changeSet.headCommit ?? null,
+    worktreeFingerprint: changeSet.worktreeFingerprint ?? null,
+  });
+
+  const outcome = deriveAssuranceOutcome(obligations, [], policy, now);
 
   const record: ChangeRecord = changeRecordSchema.parse({
     schemaVersion: 1,
@@ -306,8 +314,32 @@ export async function checkAndInvalidateStaleAssessment(
   workspaceId: string,
   record: ChangeRecord,
   actorIdentity = "system",
+  projectId?: string,
 ): Promise<{ record: ChangeRecord; becameStale: boolean; staleReasons: string[] }> {
-  const currentContracts = await listContracts(db, workspaceId);
+  let effectiveProjectId = projectId;
+  if (!effectiveProjectId) {
+    const row = await db
+      .prepare("SELECT project_id FROM change_records WHERE workspace_id=? AND assessment_id=?")
+      .bind(workspaceId, record.assessmentId)
+      .first<{ project_id: string | null }>();
+    effectiveProjectId = row?.project_id ?? undefined;
+  }
+
+  const latestSnap = effectiveProjectId
+    ? await db
+        .prepare(
+          "SELECT snapshot_id FROM system_snapshots WHERE workspace_id=? AND project_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        )
+        .bind(workspaceId, effectiveProjectId)
+        .first<{ snapshot_id: string }>()
+    : await db
+        .prepare(
+          "SELECT snapshot_id FROM system_snapshots WHERE workspace_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        )
+        .bind(workspaceId)
+        .first<{ snapshot_id: string }>();
+
+  const currentContracts = await listContracts(db, workspaceId, undefined, effectiveProjectId);
   const currentContractVersions: Record<string, string> = {};
   for (const c of currentContracts) {
     currentContractVersions[c.contractId] = c.approvedVersionId ?? c.latestVersionId;
@@ -321,7 +353,7 @@ export async function checkAndInvalidateStaleAssessment(
     : record.policyFingerprint;
 
   const checked = invalidateStaleObligations(record.obligations, {
-    snapshotId: record.snapshotId,
+    snapshotId: latestSnap?.snapshot_id ?? record.snapshotId,
     policyFingerprint: currentPolicyFp,
     candidateCommit: record.changeSet.headCommit ?? null,
     worktreeFingerprint: record.changeSet.worktreeFingerprint ?? null,
@@ -448,6 +480,7 @@ export async function submitEvidenceToAssessment(
     workspaceId,
     loaded,
     actorIdentity,
+    options.projectId,
   );
   const record = staleCheck.record;
   const now = nowIso();
