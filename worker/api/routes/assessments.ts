@@ -14,6 +14,7 @@ import {
   submitEvidenceToAssessment,
 } from "../../services/change-record-service";
 import { compositionCandidateSchema } from "../../../shared/contracts/composition";
+import { publishAssuranceGitHubCheck } from "../../services/assurance-enforcement-service";
 import { parseWith, unauthorized } from "../errors";
 import { getRequestContext, readJsonBody, type AppEnv } from "../middleware";
 
@@ -117,7 +118,11 @@ export function assessmentRoutes() {
 
   routes.put("/repositories/:repositoryId/assurance-policy", async (c) => {
     const { workspaceId, actorIdentity } = requireMaintainer(c);
-    const body = await readJsonBody(c);
+    const body = parseWith(
+      assurancePolicySchema,
+      await readJsonBody(c),
+      "Invalid repository assurance policy.",
+    );
     const result = await setRepositoryAssurancePolicy(
       c.env.DB,
       workspaceId,
@@ -157,6 +162,22 @@ export function assessmentRoutes() {
       c.req.param("compositionId"),
     );
     return c.json({ data: assessment, meta: { requestId: getRequestContext(c).requestId } });
+  });
+
+  routes.post("/assessments/:assessmentId/github-check", async (c) => {
+    const { workspaceId } = requireMaintainer(c);
+    const body = parseWith(
+      z.object({ projectId: z.string().min(1).max(128) }).strict(),
+      await readJsonBody(c),
+      "Provide projectId to publish GitHub Check.",
+    );
+    const result = await publishAssuranceGitHubCheck(
+      c.env,
+      workspaceId,
+      c.req.param("assessmentId"),
+      body.projectId,
+    );
+    return c.json({ data: result, meta: { requestId: getRequestContext(c).requestId } });
   });
 
   return routes;

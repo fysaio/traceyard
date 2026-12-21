@@ -44,7 +44,8 @@ Base commit on `origin/main`: `bdf55cf54e882148e936a080f2927c2043ce4842`
 - **Stage 4**: Assurance compiler and proof obligations implemented (`432d9f6`).
 - **Stage 5**: Validation adapters and evidence binding implemented (`2559f90`).
 - **Stage 6**: Change Record assurance cases implemented (`f9f33fd`).
-- **Stage 7**: Composition assurance and merge queue implemented:
-  - Contracts & Core: `shared/contracts/composition.ts`, `packages/core/src/composition-engine.mjs` + `.d.mts` (`assessComposition` detecting overlapping contract modifications, provider-consumer incompatibilities, overlapping migrations, and enforcing `individualEvidenceReused: false`).
-  - Persistence & Webhooks: `migrations/0029_composition_and_merge_group.sql`, `POST /api/compositions/assess`, `GET /api/compositions/:id`, and `merge_group` webhook ingestion in `worker/api/routes/repositories.ts`.
-  - Tests: `tests/unit/composition-engine.test.ts` (3/3 including Scenario F), `tests/integration/merge-group.test.ts` (1/1). Next: Stage 8 (Policy and GitHub Check enforcement).
+- **Stage 7**: Composition assurance and merge queue implemented (`5742fd3`).
+- **Stage 8**: Repository policy enforcement and GitHub Check mapping implemented:
+  - Service: `worker/services/assurance-enforcement-service.ts` (`buildGitHubCheckRunPayload`, `publishAssuranceGitHubCheck`). Rejects superseded or provisional local assessments; maps `SATISFIED` and `AUTHORIZED_EXCEPTION` to `success`, `VIOLATION` to `failure`, and `INSUFFICIENT_EVIDENCE` to `action_required`.
+  - Route: `POST /api/assessments/:assessmentId/github-check` in `worker/api/routes/assessments.ts`, plus strict Zod validation on `PUT /api/repositories/:repositoryId/assurance-policy`.
+  - Tests: `tests/integration/policy-enforcement.test.ts` (2/2). Next: Stage 9 (Unify agent-native MCP, CLI, API, and hardening).
