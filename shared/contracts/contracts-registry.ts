@@ -142,6 +142,7 @@ export const engineeringContractRecordSchema = z
     sourcePath: repositoryPathSchema.nullable(),
     ownerIdentity: z.string().min(1).max(128).nullable(),
     approvalStatus: contractApprovalStatusSchema,
+    approvedVersionId: contractVersionIdSchema.nullable().optional(),
     policy: compatibilityPolicySchema,
     latestVersionId: contractVersionIdSchema,
     createdAt: z.string().datetime({ offset: true }),

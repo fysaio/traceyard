@@ -25,7 +25,7 @@ describe("validation adapters and evidence binding", () => {
     validationType: "contract_compatibility",
     expectedEvidence: {
       adapter: "openapi_compatibility",
-      requiredScope: "AFFECTED",
+      requiredScope: "FOCUSED",
       minimumTrust: "HOSTED_UNATTESTED",
     },
     candidateCommit: commitA,
@@ -74,6 +74,7 @@ describe("validation adapters and evidence binding", () => {
       repositoryId: "repo_1",
       runId: "run_1",
       requestId: "req_1",
+      source: "HOSTED_ATTESTED",
     });
 
     expect(evidenceEnvelopeSchema.safeParse(envelope).success).toBe(true);
@@ -94,6 +95,7 @@ describe("validation adapters and evidence binding", () => {
       repositoryId: "repo_1",
       runId: "run_1",
       requestId: "req_1",
+      source: "HOSTED_ATTESTED",
     });
 
     const evalRes = evaluateEvidenceForObligation({ obligation, evidence: envelope });
@@ -125,6 +127,17 @@ describe("validation adapters and evidence binding", () => {
     });
     expect(wrongSha.accepted).toBe(false);
     expect(wrongSha.reason).toMatch(/commit/);
+
+    // Default adapter source is now HOSTED_UNATTESTED (never self-declared HOSTED_ATTESTED)
+    const defaultSource = OPENAPI_COMPATIBILITY_ADAPTER.execute({
+      obligation,
+      baseSpec,
+      candidateSpec: candSpec,
+      repositoryId: "repo_1",
+      runId: "run_def",
+      requestId: "req_def",
+    });
+    expect(defaultSource.envelope.source).toBe("HOSTED_UNATTESTED");
 
     // Wrong policy fingerprint
     const wrongPolicy = evaluateEvidenceForObligation({

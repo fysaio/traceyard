@@ -17,13 +17,13 @@ function canonicalJson(value) {
 export const DEFAULT_ASSURANCE_POLICY = {
   policyId: "default",
   version: "1.0.0",
-  requireApprovedContractsOnly: false,
+  requireApprovedContractsOnly: true,
   blockOnUnknownConsumers: true,
   blockOnTruncatedIndex: true,
-  blockOnUnexaminedSurfaces: false,
+  blockOnUnexaminedSurfaces: true,
   requireConsumerValidation: true,
-  acceptedEvidenceSources: ["LOCAL_PROVISIONAL", "HOSTED_UNATTESTED", "HOSTED_ATTESTED"],
-  minimumTrustForMerge: "HOSTED_UNATTESTED",
+  acceptedEvidenceSources: ["HOSTED_ATTESTED"],
+  minimumTrustForMerge: "HOSTED_ATTESTED",
   allowAuthorizedExceptions: true,
 };
 
@@ -72,7 +72,7 @@ export function compileProofObligations({
   // 1. Contract compatibility obligations
   for (const contractId of [...(impactResult.affectedContractIds ?? [])].sort(compare)) {
     const contract = contractById.get(contractId);
-    const reqVersion = contract?.latestVersionId ?? "unknown";
+    const reqVersion = contract?.approvedVersionId ?? contract?.latestVersionId ?? "unknown";
     const applicableEntityId =
       impactResult.findings.find((f) => f.contractId === contractId)?.affectedEntityId ??
       contractId;
@@ -81,8 +81,9 @@ export function compileProofObligations({
 
     const unapprovedBlocked =
       policy.requireApprovedContractsOnly &&
-      contract &&
-      !["approved", "maintainer_confirmed"].includes(contract.approvalStatus);
+      (!contract ||
+        !["approved", "maintainer_confirmed"].includes(contract.approvalStatus) ||
+        (contract.approvedVersionId && contract.approvedVersionId !== contract.latestVersionId));
 
     const oblId = obligationIdFor(
       assessmentId,
@@ -106,7 +107,7 @@ export function compileProofObligations({
       validationType: "contract_compatibility",
       expectedEvidence: {
         adapter: `${contract?.contractType ?? "openapi"}_compatibility`,
-        requiredScope: "AFFECTED",
+        requiredScope: "FOCUSED",
         minimumTrust: policy.minimumTrustForMerge,
       },
       candidateCommit,
@@ -169,7 +170,7 @@ export function compileProofObligations({
         validationType: "consumer_impact_check",
         expectedEvidence: {
           adapter: "consumer_contract_validation",
-          requiredScope: "AFFECTED",
+          requiredScope: "FOCUSED",
           minimumTrust: policy.minimumTrustForMerge,
         },
         candidateCommit,
@@ -222,6 +223,82 @@ export function compileProofObligations({
 
   // 4. Coverage completeness gates
   const cov = impactResult.coverage ?? {};
+  if (
+    (impactResult.changedEntityIds?.length ?? 0) === 0 ||
+    (cov.missingMappings?.length ?? 0) > 0
+  ) {
+    const oblId = obligationIdFor(
+      assessmentId,
+      "coverage:unmapped_changes",
+      snapshotId,
+      "workspace",
+      "coverage_completeness",
+    );
+    addObligation({
+      obligationId: oblId,
+      assessmentId,
+      requirementType: "coverage_gate",
+      requirementRef: "coverage:unmapped_changes",
+      requirementVersion: snapshotId,
+      applicableEntityId: "workspace",
+      applicableEntityName: "Unmapped Changed Entities",
+      applicableRepositoryId: impactResult.changeSet.repositoryId,
+      reason: "Changed paths could not be completely mapped to indexed system entities.",
+      validationType: "coverage_completeness",
+      expectedEvidence: {
+        adapter: "coverage_gate",
+        requiredScope: "AFFECTED",
+        minimumTrust: policy.minimumTrustForMerge,
+      },
+      candidateCommit,
+      worktreeFingerprint,
+      snapshotId,
+      policyFingerprint,
+      dependsOn: [],
+      status: "INSUFFICIENT_EVIDENCE",
+      evidenceRefs: [],
+      limitation:
+        cov.missingMappings?.length > 0
+          ? cov.missingMappings.join("; ")
+          : "No changed entities matched the system snapshot.",
+    });
+  }
+
+  if (policy.blockOnUnknownConsumers && (cov.unresolvedDependencies?.length ?? 0) > 0) {
+    const oblId = obligationIdFor(
+      assessmentId,
+      "coverage:unresolved_dependencies",
+      snapshotId,
+      "workspace",
+      "coverage_completeness",
+    );
+    addObligation({
+      obligationId: oblId,
+      assessmentId,
+      requirementType: "coverage_gate",
+      requirementRef: "coverage:unresolved_dependencies",
+      requirementVersion: snapshotId,
+      applicableEntityId: "workspace",
+      applicableEntityName: "Unresolved Dependencies",
+      applicableRepositoryId: impactResult.changeSet.repositoryId,
+      reason: "Policy blocks on unresolved dependency edges in the system snapshot.",
+      validationType: "coverage_completeness",
+      expectedEvidence: {
+        adapter: "coverage_gate",
+        requiredScope: "AFFECTED",
+        minimumTrust: policy.minimumTrustForMerge,
+      },
+      candidateCommit,
+      worktreeFingerprint,
+      snapshotId,
+      policyFingerprint,
+      dependsOn: [],
+      status: "INSUFFICIENT_EVIDENCE",
+      evidenceRefs: [],
+      limitation: cov.unresolvedDependencies.join("; "),
+    });
+  }
+
   if (policy.blockOnUnknownConsumers && (cov.inaccessibleConsumers?.length ?? 0) > 0) {
     const oblId = obligationIdFor(
       assessmentId,
@@ -378,15 +455,21 @@ export function invalidateStaleObligations(obligations, currentContext) {
  * Derive the deterministic AssuranceOutcome from obligations and active authorized exceptions.
  */
 export function deriveAssuranceOutcome(obligations, exceptions = [], policyInput = {}, now = new Date().toISOString()) {
+  if (!Array.isArray(obligations) || obligations.length === 0) {
+    return "INSUFFICIENT_EVIDENCE";
+  }
+
   const policy = { ...DEFAULT_ASSURANCE_POLICY, ...policyInput };
   const policyFingerprint = policyFingerprintFor(policy);
+  const nowMs = Date.parse(now);
 
   const waivedIds = new Set();
-  if (policy.allowAuthorizedExceptions) {
+  if (policy.allowAuthorizedExceptions && Number.isFinite(nowMs)) {
     for (const exc of exceptions) {
       if (exc.policyFingerprint !== policyFingerprint) continue;
-      if (exc.expiresAt <= now) continue;
-      for (const id of exc.obligationIds) waivedIds.add(id);
+      const expMs = Date.parse(exc.expiresAt);
+      if (!Number.isFinite(expMs) || expMs <= nowMs) continue;
+      for (const id of exc.obligationIds ?? []) waivedIds.add(id);
     }
   }
 
@@ -396,7 +479,7 @@ export function deriveAssuranceOutcome(obligations, exceptions = [], policyInput
 
   for (const obl of obligations) {
     if (obl.status === "SATISFIED") continue;
-    if (obl.status === "WAIVED_BY_AUTHORIZED_EXCEPTION" || waivedIds.has(obl.obligationId)) {
+    if (waivedIds.has(obl.obligationId)) {
       hasWaived = true;
       continue;
     }

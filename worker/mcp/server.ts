@@ -511,7 +511,12 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
         async (selected) => {
           let snapshotSummary: Record<string, unknown> | null;
           try {
-            const snap = await getSystemSnapshot(c.env.DB, selected.userId);
+            const snap = await getSystemSnapshot(
+              c.env.DB,
+              selected.userId,
+              undefined,
+              selected.projectId,
+            );
             snapshotSummary = {
               snapshotId: snap.snapshotId,
               repositories: snap.repositories.map((r) => ({
@@ -527,7 +532,12 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
           } catch {
             snapshotSummary = null;
           }
-          const contracts = await listContracts(c.env.DB, selected.userId);
+          const contracts = await listContracts(
+            c.env.DB,
+            selected.userId,
+            undefined,
+            selected.projectId,
+          );
           return result(
             {
               status: snapshotSummary ? "READY" : "NO_SNAPSHOT",
@@ -571,7 +581,12 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
       guard(
         "investigations:read",
         async (selected) => {
-          const data = await queryPersistedSystemGraph(c.env.DB, selected.userId, args.query);
+          const data = await queryPersistedSystemGraph(
+            c.env.DB,
+            selected.userId,
+            args.query,
+            selected.projectId,
+          );
           return result(
             {
               status: "OK",
@@ -611,7 +626,12 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
         "investigations:read",
         async (selected) => {
           if (args.contractId) {
-            const detail = await getContract(c.env.DB, selected.userId, args.contractId);
+            const detail = await getContract(
+              c.env.DB,
+              selected.userId,
+              args.contractId,
+              selected.projectId,
+            );
             return result(
               {
                 status: "OK",
@@ -628,7 +648,12 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
               args.outputChars,
             );
           }
-          const contracts = await listContracts(c.env.DB, selected.userId, args.repositoryId);
+          const contracts = await listContracts(
+            c.env.DB,
+            selected.userId,
+            args.repositoryId,
+            selected.projectId,
+          );
           return result(
             {
               status: "OK",
@@ -673,6 +698,7 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
               snapshotId: args.snapshotId,
               changeSet: args.changeSet,
               previousAssessmentId: args.previousAssessmentId,
+              projectId: selected.projectId,
             },
           );
           return result(
@@ -718,7 +744,12 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
       guard(
         "investigations:read",
         async (selected) => {
-          const record = await getChangeRecord(c.env.DB, selected.userId, args.assessmentId);
+          const record = await getChangeRecord(
+            c.env.DB,
+            selected.userId,
+            args.assessmentId,
+            selected.projectId,
+          );
           return result(
             {
               status: record.outcome,
@@ -777,6 +808,7 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
               approvalStatus: "agent_proposed",
               spec: args.spec,
             },
+            selected.projectId,
           );
           return result(
             {

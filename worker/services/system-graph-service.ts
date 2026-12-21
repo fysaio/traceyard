@@ -16,6 +16,7 @@ export async function saveSystemSnapshot(
   db: D1Database,
   workspaceId: string,
   snapshot: SystemSnapshot,
+  projectId?: string,
 ): Promise<SystemSnapshot> {
   const parsed = systemSnapshotSchema.parse({ ...snapshot, workspaceId });
   const existing = await db
@@ -53,13 +54,14 @@ export async function saveSystemSnapshot(
     db
       .prepare(
         `INSERT INTO system_snapshots(
-          workspace_id, snapshot_id, input_fingerprint, extractor_version,
+          workspace_id, snapshot_id, project_id, input_fingerprint, extractor_version,
           repositories_json, contracts_discovered_json, coverage_json, created_at, created_by
-        ) VALUES(?,?,?,?,?,?,?,?,?)`,
+        ) VALUES(?,?,?,?,?,?,?,?,?,?)`,
       )
       .bind(
         workspaceId,
         parsed.snapshotId,
+        projectId ?? null,
         parsed.inputFingerprint,
         parsed.extractorVersion,
         JSON.stringify(parsed.repositories),
@@ -134,38 +136,73 @@ export async function getSystemSnapshot(
   db: D1Database,
   workspaceId: string,
   snapshotId?: string,
+  projectId?: string,
 ): Promise<SystemSnapshot> {
   const row = snapshotId
-    ? await db
-        .prepare("SELECT * FROM system_snapshots WHERE workspace_id=? AND snapshot_id=?")
-        .bind(workspaceId, snapshotId)
-        .first<{
-          workspace_id: string;
-          snapshot_id: string;
-          input_fingerprint: string;
-          extractor_version: string;
-          repositories_json: string;
-          contracts_discovered_json: string;
-          coverage_json: string;
-          created_at: string;
-          created_by: string;
-        }>()
-    : await db
-        .prepare(
-          "SELECT * FROM system_snapshots WHERE workspace_id=? ORDER BY created_at DESC LIMIT 1",
-        )
-        .bind(workspaceId)
-        .first<{
-          workspace_id: string;
-          snapshot_id: string;
-          input_fingerprint: string;
-          extractor_version: string;
-          repositories_json: string;
-          contracts_discovered_json: string;
-          coverage_json: string;
-          created_at: string;
-          created_by: string;
-        }>();
+    ? projectId
+      ? await db
+          .prepare(
+            "SELECT * FROM system_snapshots WHERE workspace_id=? AND snapshot_id=? AND project_id=?",
+          )
+          .bind(workspaceId, snapshotId, projectId)
+          .first<{
+            workspace_id: string;
+            snapshot_id: string;
+            input_fingerprint: string;
+            extractor_version: string;
+            repositories_json: string;
+            contracts_discovered_json: string;
+            coverage_json: string;
+            created_at: string;
+            created_by: string;
+          }>()
+      : await db
+          .prepare("SELECT * FROM system_snapshots WHERE workspace_id=? AND snapshot_id=?")
+          .bind(workspaceId, snapshotId)
+          .first<{
+            workspace_id: string;
+            snapshot_id: string;
+            input_fingerprint: string;
+            extractor_version: string;
+            repositories_json: string;
+            contracts_discovered_json: string;
+            coverage_json: string;
+            created_at: string;
+            created_by: string;
+          }>()
+    : projectId
+      ? await db
+          .prepare(
+            "SELECT * FROM system_snapshots WHERE workspace_id=? AND project_id=? ORDER BY created_at DESC LIMIT 1",
+          )
+          .bind(workspaceId, projectId)
+          .first<{
+            workspace_id: string;
+            snapshot_id: string;
+            input_fingerprint: string;
+            extractor_version: string;
+            repositories_json: string;
+            contracts_discovered_json: string;
+            coverage_json: string;
+            created_at: string;
+            created_by: string;
+          }>()
+      : await db
+          .prepare(
+            "SELECT * FROM system_snapshots WHERE workspace_id=? ORDER BY created_at DESC LIMIT 1",
+          )
+          .bind(workspaceId)
+          .first<{
+            workspace_id: string;
+            snapshot_id: string;
+            input_fingerprint: string;
+            extractor_version: string;
+            repositories_json: string;
+            contracts_discovered_json: string;
+            coverage_json: string;
+            created_at: string;
+            created_by: string;
+          }>();
 
   if (!row) throw notFound("System snapshot not found.");
 
@@ -249,8 +286,9 @@ export async function queryPersistedSystemGraph(
   db: D1Database,
   workspaceId: string,
   query: Partial<GraphQuery>,
+  projectId?: string,
 ) {
-  const snapshot = await getSystemSnapshot(db, workspaceId, query.snapshotId);
+  const snapshot = await getSystemSnapshot(db, workspaceId, query.snapshotId, projectId);
   return querySystemGraph(snapshot, query);
 }
 

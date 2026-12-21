@@ -150,6 +150,32 @@ describe("Change Record assurance lifecycle and acceptance scenarios A-E", () =>
       env,
     );
     expect(ctrRes.status).toBe(201);
+    const ctrBody = (await ctrRes.json()) as {
+      data: { contract: { contractId: string }; version: { versionId: string } };
+    };
+    await app.request(
+      `${ORIGIN}/api/contracts/${ctrBody.data.contract.contractId}/approval`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: ORIGIN, Cookie: user.cookie },
+        body: JSON.stringify({
+          versionId: ctrBody.data.version.versionId,
+          toStatus: "approved",
+          reason: "Approved baseline API contract",
+        }),
+      },
+      env,
+    );
+
+    // Explicitly configure policy accepting HOSTED_UNATTESTED for this scenario (default policy is HOSTED_ATTESTED fail-closed)
+    const testPolicyOverride = {
+      acceptedEvidenceSources: ["HOSTED_UNATTESTED", "HOSTED_ATTESTED"],
+      minimumTrustForMerge: "HOSTED_UNATTESTED",
+      requireApprovedContractsOnly: true,
+      blockOnUnknownConsumers: true,
+      blockOnTruncatedIndex: true,
+      blockOnUnexaminedSurfaces: true,
+    };
 
     // Scenario A: Non-breaking optional response property
     const commitA = "a".repeat(40);
@@ -160,6 +186,7 @@ describe("Change Record assurance lifecycle and acceptance scenarios A-E", () =>
         headers: { "Content-Type": "application/json", Origin: ORIGIN, Cookie: user.cookie },
         body: JSON.stringify({
           snapshotId: mergedSnap.snapshotId,
+          policyOverride: testPolicyOverride,
           changeSet: {
             changeId: "chg_A",
             repositoryId: "repo_billing",
@@ -189,6 +216,7 @@ describe("Change Record assurance lifecycle and acceptance scenarios A-E", () =>
       repositoryId: "repo_billing",
       runId: "run_a",
       requestId: "req_a",
+      source: "HOSTED_UNATTESTED",
     });
 
     await app.request(
@@ -201,7 +229,7 @@ describe("Change Record assurance lifecycle and acceptance scenarios A-E", () =>
       env,
     );
 
-    // Satisfy both consumer obligations
+    // Satisfy both consumer obligations with obligation-specific binding matching each obligation's adapter
     for (const cObl of asmtA.obligations.filter((o) => o.validationType === "consumer_impact_check")) {
       const { envelope: cEnv } = OPENAPI_COMPATIBILITY_ADAPTER.execute({
         obligation: cObl,
@@ -210,7 +238,15 @@ describe("Change Record assurance lifecycle and acceptance scenarios A-E", () =>
         repositoryId: cObl.applicableRepositoryId ?? "repo_billing",
         runId: `run_${cObl.obligationId}`,
         requestId: `req_${cObl.obligationId}`,
+        source: "HOSTED_UNATTESTED",
       });
+      cEnv.binding = {
+        obligationId: cObl.obligationId,
+        snapshotId: cObl.snapshotId,
+        contractVersionId: null,
+        adapter: cObl.expectedEvidence.adapter,
+        adapterVersion: "consumer/1.0.0",
+      };
       await app.request(
         `${ORIGIN}/api/assessments/${asmtA.assessmentId}/evidence`,
         {
@@ -239,6 +275,7 @@ describe("Change Record assurance lifecycle and acceptance scenarios A-E", () =>
         headers: { "Content-Type": "application/json", Origin: ORIGIN, Cookie: user.cookie },
         body: JSON.stringify({
           snapshotId: mergedSnap.snapshotId,
+          policyOverride: testPolicyOverride,
           changeSet: {
             changeId: "chg_B",
             repositoryId: "repo_billing",

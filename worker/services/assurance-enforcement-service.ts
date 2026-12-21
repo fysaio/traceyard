@@ -1,7 +1,10 @@
 import type { ChangeRecord } from "../../shared/contracts/assurance";
 import { badRequest, conflict, notFound } from "../api/errors";
 import { githubRequest } from "../repositories/github";
-import { getChangeRecord } from "./change-record-service";
+import {
+  checkAndInvalidateStaleAssessment,
+  getChangeRecord,
+} from "./change-record-service";
 
 export interface GitHubCheckRunPayload {
   name: string;
@@ -87,7 +90,19 @@ export async function publishAssuranceGitHubCheck(
   projectId: string,
   fetcher: typeof fetch = fetch,
 ): Promise<{ payload: GitHubCheckRunPayload; published: boolean; checkRunId: number | null }> {
-  const record = await getChangeRecord(env.DB, workspaceId, assessmentId);
+  const loaded = await getChangeRecord(env.DB, workspaceId, assessmentId);
+  const { record, becameStale, staleReasons } = await checkAndInvalidateStaleAssessment(
+    env.DB,
+    workspaceId,
+    loaded,
+    "github_check_publisher",
+  );
+  if (becameStale || record.obligations.some((o) => o.status === "STALE")) {
+    throw conflict(
+      "ASSESSMENT_STALE",
+      `Assessment ${assessmentId} is stale and cannot publish a current GitHub Check: ${staleReasons.join(" ") || "Inputs changed."}`,
+    );
+  }
   const payload = buildGitHubCheckRunPayload(record);
 
   const repo = await env.DB.prepare(

@@ -10,7 +10,12 @@ import type {
 import type { EvidenceEnvelope, EvidenceSource } from "../../shared/contracts/evidence";
 
 export const TRUST_RANK: Record<EvidenceSource, number>;
+export const SCOPE_RANK: Record<EvidenceEnvelope["scope"], number>;
 export function meetsTrustThreshold(source: EvidenceSource, minimumTrust: EvidenceSource): boolean;
+export function meetsScopeThreshold(
+  scope: EvidenceEnvelope["scope"],
+  requiredScope: EvidenceEnvelope["scope"],
+): boolean;
 
 export function evaluateEvidenceForObligation(input: {
   obligation: ProofObligation;

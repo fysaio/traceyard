@@ -77,6 +77,7 @@ export function assessmentRoutes() {
       actorIdentity,
       body.evidence,
       body.obligationId,
+      { trustedSupervisor: false },
     );
     return c.json({ data: result, meta: { requestId: getRequestContext(c).requestId } });
   });

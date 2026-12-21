@@ -42,16 +42,16 @@ export const assurancePolicySchema = z
   .object({
     policyId: z.string().min(1).max(128).default("default"),
     version: z.string().min(1).max(64).default("1.0.0"),
-    requireApprovedContractsOnly: z.boolean().default(false),
+    requireApprovedContractsOnly: z.boolean().default(true),
     blockOnUnknownConsumers: z.boolean().default(true),
     blockOnTruncatedIndex: z.boolean().default(true),
-    blockOnUnexaminedSurfaces: z.boolean().default(false),
+    blockOnUnexaminedSurfaces: z.boolean().default(true),
     requireConsumerValidation: z.boolean().default(true),
     acceptedEvidenceSources: z
       .array(evidenceSourceSchema)
       .min(1)
-      .default(["LOCAL_PROVISIONAL", "HOSTED_UNATTESTED", "HOSTED_ATTESTED"]),
-    minimumTrustForMerge: evidenceSourceSchema.default("HOSTED_UNATTESTED"),
+      .default(["HOSTED_ATTESTED"]),
+    minimumTrustForMerge: evidenceSourceSchema.default("HOSTED_ATTESTED"),
     allowAuthorizedExceptions: z.boolean().default(true),
     requiredCheckPolicy: z
       .object({
@@ -81,6 +81,7 @@ export const proofObligationSchema = z
         adapter: z.string().min(1).max(128),
         requiredScope: evidenceScopeSchema,
         minimumTrust: evidenceSourceSchema,
+        inputFingerprint: digest.optional(),
       })
       .strict(),
     candidateCommit: commitSha.nullable(),

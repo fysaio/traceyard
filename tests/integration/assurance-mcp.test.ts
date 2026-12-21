@@ -119,7 +119,7 @@ describe("assurance MCP tools and authorization boundaries", () => {
       index: analyzeRepositoryFiles(files),
       files,
     });
-    await saveSystemSnapshot(env.DB, userA.userId, snap);
+    await saveSystemSnapshot(env.DB, userA.userId, snap, userA.projectId);
 
     const readOnlyA = await issueAccessToken(userA.userId, userA.projectId, ["investigations:read"]);
     const readWriteA = await issueAccessToken(userA.userId, userA.projectId, [

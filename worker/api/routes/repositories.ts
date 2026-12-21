@@ -27,6 +27,7 @@ import { getRequestContext, readJsonBody, type AppEnv } from "../middleware";
 import { nowIso } from "../../lib/time";
 import { sha256Hex, randomId } from "../../lib/crypto";
 import { canonicalJson } from "../../../shared/contracts/evidence";
+import { assessAndSaveComposition } from "../../services/change-record-service";
 import type { RepositoryRecord, RepositoryJob } from "../../../shared/repository/contracts";
 interface GitHubRepo {
   id: number;
@@ -79,18 +80,60 @@ export function createRepositoryRoutes(fetcher: typeof fetch = fetch) {
         };
       };
     if (event === "merge_group" && b.repository && b.merge_group && /^[a-f0-9]{40}$/.test(b.merge_group.head_sha)) {
+      const eventId = randomId("mge");
+      const status = b.action === "destroyed" ? "CANCELLED" : "QUEUED";
+      let compositionId: string | null = null;
+      let finalStatus = status;
+
+      if (b.action !== "destroyed") {
+        const repo = await c.env.DB.prepare(
+          `SELECT r.project_id, p.owner_user_id
+           FROM project_repositories r
+           JOIN projects p ON p.id=r.project_id
+           JOIN github_installations g ON g.id=r.installation_id
+           WHERE r.repository_id=? AND g.suspended=0`,
+        )
+          .bind(b.repository.id)
+          .first<{ project_id: string; owner_user_id: string }>();
+        if (repo) {
+          const snap = await c.env.DB.prepare(
+            "SELECT snapshot_id FROM system_snapshots WHERE workspace_id=? AND project_id=? ORDER BY created_at DESC LIMIT 1",
+          )
+            .bind(repo.owner_user_id, repo.project_id)
+            .first<{ snapshot_id: string }>();
+          const comp = await assessAndSaveComposition(c.env.DB, repo.owner_user_id, {
+            repositoryId: repo.project_id,
+            mergeGroupCommit: b.merge_group.head_sha,
+            baseCommit: b.merge_group.base_sha ?? null,
+            snapshotId: snap?.snapshot_id,
+            candidates: [
+              {
+                changeId: `mg_${b.merge_group.head_sha.slice(0, 12)}`,
+                headCommit: b.merge_group.head_sha,
+                changedPaths: ["."],
+                contractDeltas: [],
+              },
+            ],
+            combinedVerified: false,
+          });
+          compositionId = comp.compositionId;
+          finalStatus = "ASSESSED";
+        }
+      }
+
       await c.env.DB.prepare(
-        `INSERT INTO merge_group_events(event_id, repository_id, head_sha, base_sha, head_ref, action, status, created_at)
-         VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING`,
+        `INSERT INTO merge_group_events(event_id, repository_id, head_sha, base_sha, head_ref, action, status, composition_id, created_at)
+         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING`,
       )
         .bind(
-          randomId("mge"),
+          eventId,
           b.repository.id,
           b.merge_group.head_sha,
           b.merge_group.base_sha ?? null,
           b.merge_group.head_ref ?? null,
           b.action ?? "checks_requested",
-          b.action === "destroyed" ? "CANCELLED" : "QUEUED",
+          finalStatus,
+          compositionId,
           nowIso(),
         )
         .run();

@@ -13,13 +13,25 @@ export const TRUST_RANK = {
   HOSTED_ATTESTED: 3,
 };
 
+export const SCOPE_RANK = {
+  FOCUSED: 1,
+  AFFECTED: 2,
+  REQUIRED: 3,
+  FULL: 4,
+};
+
 export function meetsTrustThreshold(source, minimumTrust) {
   return (TRUST_RANK[source] ?? 0) >= (TRUST_RANK[minimumTrust] ?? 99);
 }
 
+export function meetsScopeThreshold(scope, requiredScope) {
+  return (SCOPE_RANK[scope] ?? 0) >= (SCOPE_RANK[requiredScope] ?? 99);
+}
+
 /**
  * Evaluate whether an EvidenceEnvelope validly satisfies a ProofObligation
- * under the exact candidate identity, policy, and trust boundary.
+ * under the exact obligation, adapter, scope, candidate, snapshot, contract version,
+ * policy, input fingerprint, and trust boundary.
  */
 export function evaluateEvidenceForObligation({
   obligation,
@@ -34,6 +46,17 @@ export function evaluateEvidenceForObligation({
       status: "INSUFFICIENT_EVIDENCE",
       reason: "No evidence provided for obligation.",
       evidenceId: null,
+    };
+  }
+
+  // 0. Require non-empty candidate identity (commit or worktree fingerprint)
+  if (!obligation.candidateCommit && !obligation.worktreeFingerprint) {
+    return {
+      obligationId: obligation.obligationId,
+      accepted: false,
+      status: "INSUFFICIENT_EVIDENCE",
+      reason: "Obligation lacks both candidate commit and worktree fingerprint.",
+      evidenceId: evidence.evidenceId,
     };
   }
 
@@ -61,7 +84,7 @@ export function evaluateEvidenceForObligation({
     };
   }
 
-  // 2. Policy binding
+  // 2. Policy & input fingerprint binding
   if (evidence.revision?.policyFingerprint !== obligation.policyFingerprint) {
     return {
       obligationId: obligation.obligationId,
@@ -72,12 +95,87 @@ export function evaluateEvidenceForObligation({
     };
   }
 
-  // 3. Trust boundary enforcement
-  const acceptedSources = policy?.acceptedEvidenceSources ?? [
-    "LOCAL_PROVISIONAL",
-    "HOSTED_UNATTESTED",
-    "HOSTED_ATTESTED",
-  ];
+  if (
+    obligation.expectedEvidence?.inputFingerprint &&
+    evidence.revision?.inputFingerprint !== obligation.expectedEvidence.inputFingerprint
+  ) {
+    return {
+      obligationId: obligation.obligationId,
+      accepted: false,
+      status: "INSUFFICIENT_EVIDENCE",
+      reason: "Evidence input fingerprint does not match obligation expected input fingerprint.",
+      evidenceId: evidence.evidenceId,
+    };
+  }
+
+  // 3. Obligation-specific binding: obligationId, snapshotId, adapter, contractVersionId
+  const binding = evidence.binding;
+  if (!binding) {
+    return {
+      obligationId: obligation.obligationId,
+      accepted: false,
+      status: "INSUFFICIENT_EVIDENCE",
+      reason: "Evidence is missing required obligation-specific binding metadata.",
+      evidenceId: evidence.evidenceId,
+    };
+  }
+  if (binding.obligationId !== obligation.obligationId) {
+    return {
+      obligationId: obligation.obligationId,
+      accepted: false,
+      status: "INSUFFICIENT_EVIDENCE",
+      reason: `Evidence is bound to obligation ${binding.obligationId}, not ${obligation.obligationId}.`,
+      evidenceId: evidence.evidenceId,
+    };
+  }
+  if (binding.snapshotId !== obligation.snapshotId) {
+    return {
+      obligationId: obligation.obligationId,
+      accepted: false,
+      status: "INSUFFICIENT_EVIDENCE",
+      reason: `Evidence snapshot (${binding.snapshotId}) does not match obligation snapshot (${obligation.snapshotId}).`,
+      evidenceId: evidence.evidenceId,
+    };
+  }
+  if (
+    obligation.expectedEvidence?.adapter &&
+    binding.adapter !== obligation.expectedEvidence.adapter
+  ) {
+    return {
+      obligationId: obligation.obligationId,
+      accepted: false,
+      status: "INSUFFICIENT_EVIDENCE",
+      reason: `Evidence adapter "${binding.adapter}" does not match required adapter "${obligation.expectedEvidence.adapter}".`,
+      evidenceId: evidence.evidenceId,
+    };
+  }
+  if (
+    obligation.requirementType === "contract" &&
+    binding.contractVersionId !== obligation.requirementVersion
+  ) {
+    return {
+      obligationId: obligation.obligationId,
+      accepted: false,
+      status: "INSUFFICIENT_EVIDENCE",
+      reason: `Evidence contract version (${binding.contractVersionId ?? "none"}) does not match required version (${obligation.requirementVersion}).`,
+      evidenceId: evidence.evidenceId,
+    };
+  }
+
+  // 4. Required scope enforcement
+  const requiredScope = obligation.expectedEvidence?.requiredScope ?? "FOCUSED";
+  if (!meetsScopeThreshold(evidence.scope, requiredScope)) {
+    return {
+      obligationId: obligation.obligationId,
+      accepted: false,
+      status: "INSUFFICIENT_EVIDENCE",
+      reason: `Evidence scope "${evidence.scope}" does not satisfy required scope "${requiredScope}".`,
+      evidenceId: evidence.evidenceId,
+    };
+  }
+
+  // 5. Trust boundary enforcement (fail closed: default requires HOSTED_ATTESTED)
+  const acceptedSources = policy?.acceptedEvidenceSources ?? ["HOSTED_ATTESTED"];
   if (!acceptedSources.includes(evidence.source)) {
     return {
       obligationId: obligation.obligationId,
@@ -88,7 +186,7 @@ export function evaluateEvidenceForObligation({
     };
   }
 
-  const minTrust = obligation.expectedEvidence?.minimumTrust ?? "LOCAL_PROVISIONAL";
+  const minTrust = obligation.expectedEvidence?.minimumTrust ?? "HOSTED_ATTESTED";
   if (!meetsTrustThreshold(evidence.source, minTrust)) {
     return {
       obligationId: obligation.obligationId,
@@ -168,7 +266,7 @@ export const OPENAPI_COMPATIBILITY_ADAPTER = {
     repositoryId,
     runId,
     requestId,
-    source = "HOSTED_ATTESTED",
+    source = "HOSTED_UNATTESTED",
     now = new Date().toISOString(),
   }) {
     const assessment = compareOpenApiSpecs(baseSpec, candidateSpec, compatibilityPolicy);
@@ -207,6 +305,17 @@ export const OPENAPI_COMPATIBILITY_ADAPTER = {
         inputFingerprint,
         policyFingerprint: obligation.policyFingerprint,
         environmentFingerprint,
+      },
+      binding: {
+        obligationId: obligation.obligationId,
+        snapshotId: obligation.snapshotId,
+        contractVersionId:
+          obligation.requirementType === "contract" &&
+          /^ctrv_[a-f0-9]{24}$/.test(obligation.requirementVersion)
+            ? obligation.requirementVersion
+            : null,
+        adapter: "openapi_compatibility",
+        adapterVersion: COMPATIBILITY_ENGINE_VERSION,
       },
       checks: [
         {
