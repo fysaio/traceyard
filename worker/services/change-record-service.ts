@@ -1,0 +1,500 @@
+import {
+  assurancePolicySchema,
+  changeRecordSchema,
+  type AssurancePolicy,
+  type AuthorizedException,
+  type ChangeRecord,
+  type ProofObligation,
+} from "../../shared/contracts/assurance";
+import { changeSetSchema, type ChangeSet } from "../../shared/contracts/impact-analysis";
+import { evidenceEnvelopeSchema, type EvidenceEnvelope } from "../../shared/contracts/evidence";
+import {
+  ASSURANCE_COMPILER_VERSION,
+  compileProofObligations,
+  DEFAULT_ASSURANCE_POLICY,
+  deriveAssuranceOutcome,
+  policyFingerprintFor,
+} from "../../packages/core/src/assurance-compiler.mjs";
+import { analyzeCrossSystemImpact } from "../../packages/core/src/impact-engine.mjs";
+import { evaluateEvidenceForObligation } from "../../packages/core/src/validation-adapters.mjs";
+import { getSystemSnapshot } from "./system-graph-service";
+import { listContracts, type ActorKind } from "./contract-registry-service";
+import type { EngineeringContractRecord } from "../../shared/contracts/contracts-registry";
+import { badRequest, forbidden, notFound } from "../api/errors";
+import { randomId, sha256Hex } from "../lib/crypto";
+import { nowIso } from "../lib/time";
+
+export async function getRepositoryAssurancePolicy(
+  db: D1Database,
+  workspaceId: string,
+  repositoryId: string,
+): Promise<{ policy: AssurancePolicy; policyFingerprint: string }> {
+  const row = await db
+    .prepare(
+      "SELECT policy_json, policy_fingerprint FROM repository_assurance_policies WHERE workspace_id=? AND repository_id=?",
+    )
+    .bind(workspaceId, repositoryId)
+    .first<{ policy_json: string; policy_fingerprint: string }>();
+  if (!row) {
+    const policy = assurancePolicySchema.parse(DEFAULT_ASSURANCE_POLICY);
+    return { policy, policyFingerprint: policyFingerprintFor(policy) };
+  }
+  const policy = assurancePolicySchema.parse(JSON.parse(row.policy_json));
+  return { policy, policyFingerprint: row.policy_fingerprint };
+}
+
+export async function setRepositoryAssurancePolicy(
+  db: D1Database,
+  workspaceId: string,
+  repositoryId: string,
+  actorIdentity: string,
+  actorKind: ActorKind,
+  rawPolicy: unknown,
+): Promise<{ policy: AssurancePolicy; policyFingerprint: string }> {
+  if (actorKind === "agent") {
+    throw forbidden(
+      "AGENT_POLICY_FORBIDDEN",
+      "An agent cannot modify repository assurance policy.",
+    );
+  }
+  const policy = assurancePolicySchema.parse(rawPolicy);
+  const fp = policyFingerprintFor(policy);
+  const now = nowIso();
+  await db
+    .prepare(
+      `INSERT INTO repository_assurance_policies(
+        workspace_id, repository_id, policy_version, policy_fingerprint, policy_json, updated_by, updated_at
+      ) VALUES(?,?,?,?,?,?,?)
+      ON CONFLICT(workspace_id, repository_id) DO UPDATE SET
+        policy_version=excluded.policy_version,
+        policy_fingerprint=excluded.policy_fingerprint,
+        policy_json=excluded.policy_json,
+        updated_by=excluded.updated_by,
+        updated_at=excluded.updated_at`,
+    )
+    .bind(workspaceId, repositoryId, policy.version, fp, JSON.stringify(policy), actorIdentity, now)
+    .run();
+  return { policy, policyFingerprint: fp };
+}
+
+export async function createChangeAssessment(
+  db: D1Database,
+  workspaceId: string,
+  actorIdentity: string,
+  input: {
+    snapshotId?: string;
+    changeSet: ChangeSet;
+    policyOverride?: Partial<AssurancePolicy>;
+    previousAssessmentId?: string;
+  },
+): Promise<ChangeRecord> {
+  const changeSet = changeSetSchema.parse(input.changeSet);
+  const snapshot = await getSystemSnapshot(db, workspaceId, input.snapshotId);
+  const contracts = await listContracts(db, workspaceId);
+  const storedPolicy = await getRepositoryAssurancePolicy(db, workspaceId, changeSet.repositoryId);
+  const policy = assurancePolicySchema.parse({
+    ...storedPolicy.policy,
+    ...(input.policyOverride ?? {}),
+  });
+  const policyFingerprint = policyFingerprintFor(policy);
+  const now = nowIso();
+
+  const assessmentId = `asmt_${(
+    await sha256Hex(
+      `${workspaceId}:${changeSet.changeId}:${changeSet.headCommit ?? changeSet.worktreeFingerprint ?? now}:${snapshot.snapshotId}:${policyFingerprint}:${randomId("n")}`,
+    )
+  ).slice(0, 24)}`;
+
+  const impactResult = analyzeCrossSystemImpact({
+    snapshot,
+    changeSet,
+    contracts,
+  });
+
+  const obligations = compileProofObligations({
+    assessmentId,
+    impactResult,
+    contracts,
+    policy,
+    candidateCommit: changeSet.headCommit ?? null,
+    worktreeFingerprint: changeSet.worktreeFingerprint ?? null,
+  });
+
+  const outcome = deriveAssuranceOutcome(obligations, [], policy, now);
+  const contractVersions = impactResult.affectedContractIds
+    .map((cid: string) => contracts.find((c: EngineeringContractRecord) => c.contractId === cid))
+    .filter((c: EngineeringContractRecord | undefined): c is EngineeringContractRecord => Boolean(c))
+    .map((c: EngineeringContractRecord) => ({
+      contractId: c.contractId,
+      versionId: c.latestVersionId,
+      contentFingerprint: c.latestVersionId.replace("ctrv_", "").padEnd(64, "0"),
+    }));
+
+  const record: ChangeRecord = changeRecordSchema.parse({
+    schemaVersion: 1,
+    assessmentId,
+    workspaceId,
+    repositoryId: changeSet.repositoryId,
+    changeSet,
+    snapshotId: snapshot.snapshotId,
+    contractVersions,
+    policy,
+    policyFingerprint,
+    compilerVersion: ASSURANCE_COMPILER_VERSION,
+    adapterVersions: {},
+    obligations,
+    evidence: [],
+    unknowns: impactResult.coverage,
+    exceptions: [],
+    outcome,
+    supersededByAssessmentId: null,
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  const statements: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `INSERT INTO change_records(
+          assessment_id, workspace_id, repository_id, candidate_commit, worktree_fingerprint,
+          snapshot_id, policy_fingerprint, compiler_version, outcome, superseded_by_assessment_id,
+          record_json, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .bind(
+        assessmentId,
+        workspaceId,
+        changeSet.repositoryId,
+        changeSet.headCommit ?? null,
+        changeSet.worktreeFingerprint ?? null,
+        snapshot.snapshotId,
+        policyFingerprint,
+        ASSURANCE_COMPILER_VERSION,
+        outcome,
+        null,
+        JSON.stringify(record),
+        now,
+        now,
+      ),
+    ...obligations.map((obl) =>
+      db
+        .prepare(
+          `INSERT INTO proof_obligations(
+            obligation_id, assessment_id, workspace_id, status, validation_type, requirement_ref, obligation_json
+          ) VALUES(?,?,?,?,?,?,?)`,
+        )
+        .bind(
+          obl.obligationId,
+          assessmentId,
+          workspaceId,
+          obl.status,
+          obl.validationType,
+          obl.requirementRef,
+          JSON.stringify(obl),
+        ),
+    ),
+    db
+      .prepare(
+        `INSERT INTO assessment_events(
+          event_id, workspace_id, assessment_id, event_type, actor, details_json, created_at
+        ) VALUES(?,?,?,?,?,?,?)`,
+      )
+      .bind(
+        randomId("evt"),
+        workspaceId,
+        assessmentId,
+        "ASSESSMENT_CREATED",
+        actorIdentity,
+        JSON.stringify({ outcome, obligationCount: obligations.length }),
+        now,
+      ),
+  ];
+
+  if (input.previousAssessmentId) {
+    statements.push(
+      db
+        .prepare(
+          "UPDATE change_records SET superseded_by_assessment_id=?, updated_at=? WHERE workspace_id=? AND assessment_id=?",
+        )
+        .bind(assessmentId, now, workspaceId, input.previousAssessmentId),
+    );
+  }
+
+  for (let i = 0; i < statements.length; i += 50) {
+    await db.batch(statements.slice(i, i + 50));
+  }
+
+  return record;
+}
+
+export async function getChangeRecord(
+  db: D1Database,
+  workspaceId: string,
+  assessmentId: string,
+): Promise<ChangeRecord> {
+  const row = await db
+    .prepare(
+      "SELECT record_json, superseded_by_assessment_id FROM change_records WHERE workspace_id=? AND assessment_id=?",
+    )
+    .bind(workspaceId, assessmentId)
+    .first<{ record_json: string; superseded_by_assessment_id: string | null }>();
+  if (!row) throw notFound("Change record not found.");
+  const parsed = JSON.parse(row.record_json) as ChangeRecord;
+  return {
+    ...parsed,
+    supersededByAssessmentId: row.superseded_by_assessment_id,
+  };
+}
+
+export async function listChangeRecords(
+  db: D1Database,
+  workspaceId: string,
+  repositoryId?: string,
+): Promise<ChangeRecord[]> {
+  const rows = repositoryId
+    ? await db
+        .prepare(
+          "SELECT record_json, superseded_by_assessment_id FROM change_records WHERE workspace_id=? AND repository_id=? ORDER BY created_at DESC LIMIT 50",
+        )
+        .bind(workspaceId, repositoryId)
+        .all()
+    : await db
+        .prepare(
+          "SELECT record_json, superseded_by_assessment_id FROM change_records WHERE workspace_id=? ORDER BY created_at DESC LIMIT 50",
+        )
+        .bind(workspaceId)
+        .all();
+
+  return (rows.results as Array<{ record_json: string; superseded_by_assessment_id: string | null }>).map(
+    (r) => ({
+      ...(JSON.parse(r.record_json) as ChangeRecord),
+      supersededByAssessmentId: r.superseded_by_assessment_id,
+    }),
+  );
+}
+
+export async function submitEvidenceToAssessment(
+  db: D1Database,
+  workspaceId: string,
+  assessmentId: string,
+  actorIdentity: string,
+  rawEvidence: unknown,
+  targetObligationId?: string,
+): Promise<{
+  record: ChangeRecord;
+  evaluations: Array<{ obligationId: string; accepted: boolean; status: string; reason: string }>;
+}> {
+  const record = await getChangeRecord(db, workspaceId, assessmentId);
+  const evidence: EvidenceEnvelope = evidenceEnvelopeSchema.parse(rawEvidence);
+  const now = nowIso();
+
+  const evaluations: Array<{ obligationId: string; accepted: boolean; status: string; reason: string }> =
+    [];
+  const updatedObligations: ProofObligation[] = record.obligations.map((obl) => {
+    if (targetObligationId && obl.obligationId !== targetObligationId) return obl;
+    if (!targetObligationId && obl.validationType === "coverage_completeness") return obl;
+
+    const evalRes = evaluateEvidenceForObligation({
+      obligation: obl,
+      evidence,
+      policy: record.policy,
+      now,
+    });
+    evaluations.push(evalRes);
+    if (!evalRes.accepted && evalRes.status === "INSUFFICIENT_EVIDENCE") {
+      return {
+        ...obl,
+        status: obl.status === "SATISFIED" ? obl.status : evalRes.status,
+        limitation: evalRes.reason,
+      };
+    }
+    return {
+      ...obl,
+      status: evalRes.status,
+      evidenceRefs: [...new Set([...obl.evidenceRefs, evidence.evidenceId])],
+      limitation: evalRes.status === "SATISFIED" ? null : evalRes.reason,
+    };
+  });
+
+  const nextEvidence = [
+    ...record.evidence.filter((e) => e.evidenceId !== evidence.evidenceId),
+    evidence,
+  ];
+  const nextOutcome = deriveAssuranceOutcome(
+    updatedObligations,
+    record.exceptions,
+    record.policy,
+    now,
+  );
+  const nextRecord: ChangeRecord = {
+    ...record,
+    obligations: updatedObligations,
+    evidence: nextEvidence,
+    outcome: nextOutcome,
+    updatedAt: now,
+  };
+
+  const statements: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `INSERT INTO assurance_evidence(
+          evidence_id, assessment_id, workspace_id, source, state, claim,
+          commit_sha, worktree_fingerprint, policy_fingerprint, envelope_json, created_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(workspace_id, assessment_id, evidence_id) DO NOTHING`,
+      )
+      .bind(
+        evidence.evidenceId,
+        assessmentId,
+        workspaceId,
+        evidence.source,
+        evidence.state,
+        evidence.claim,
+        evidence.revision.commit,
+        evidence.revision.worktreeFingerprint,
+        evidence.revision.policyFingerprint,
+        JSON.stringify(evidence),
+        now,
+      ),
+    ...updatedObligations.map((obl) =>
+      db
+        .prepare(
+          "UPDATE proof_obligations SET status=?, obligation_json=? WHERE workspace_id=? AND assessment_id=? AND obligation_id=?",
+        )
+        .bind(obl.status, JSON.stringify(obl), workspaceId, assessmentId, obl.obligationId),
+    ),
+    db
+      .prepare(
+        "UPDATE change_records SET outcome=?, record_json=?, updated_at=? WHERE workspace_id=? AND assessment_id=?",
+      )
+      .bind(nextOutcome, JSON.stringify(nextRecord), now, workspaceId, assessmentId),
+    db
+      .prepare(
+        `INSERT INTO assessment_events(
+          event_id, workspace_id, assessment_id, event_type, actor, details_json, created_at
+        ) VALUES(?,?,?,?,?,?,?)`,
+      )
+      .bind(
+        randomId("evt"),
+        workspaceId,
+        assessmentId,
+        "EVIDENCE_SUBMITTED",
+        actorIdentity,
+        JSON.stringify({ evidenceId: evidence.evidenceId, outcome: nextOutcome, evaluations }),
+        now,
+      ),
+  ];
+
+  for (let i = 0; i < statements.length; i += 50) {
+    await db.batch(statements.slice(i, i + 50));
+  }
+
+  return { record: nextRecord, evaluations };
+}
+
+export async function grantAuthorizedException(
+  db: D1Database,
+  workspaceId: string,
+  assessmentId: string,
+  actorIdentity: string,
+  actorKind: ActorKind,
+  input: {
+    obligationIds: string[];
+    reason: string;
+    scope: string;
+    expiresAt: string;
+  },
+): Promise<ChangeRecord> {
+  if (actorKind === "agent") {
+    throw forbidden(
+      "AGENT_EXCEPTION_FORBIDDEN",
+      "An agent cannot authorize an engineering exception.",
+    );
+  }
+  const record = await getChangeRecord(db, workspaceId, assessmentId);
+  if (!record.policy.allowAuthorizedExceptions) {
+    throw forbidden(
+      "EXCEPTIONS_DISABLED",
+      "Repository policy does not permit authorized exceptions.",
+    );
+  }
+  const validOblIds = new Set(record.obligations.map((o) => o.obligationId));
+  for (const id of input.obligationIds) {
+    if (!validOblIds.has(id)) {
+      throw badRequest("UNKNOWN_OBLIGATION", `Obligation ${id} does not belong to this assessment.`);
+    }
+  }
+
+  const now = nowIso();
+  const exc: AuthorizedException = {
+    exceptionId: `exc_${(await sha256Hex(`${assessmentId}:${now}:${randomId("x")}`)).slice(0, 24)}`,
+    workspaceId,
+    assessmentId,
+    obligationIds: input.obligationIds,
+    authorizedBy: actorIdentity,
+    reason: input.reason,
+    scope: input.scope,
+    policyFingerprint: record.policyFingerprint,
+    createdAt: now,
+    expiresAt: input.expiresAt,
+  };
+
+  const nextExceptions = [...record.exceptions, exc];
+  const nextObligations = record.obligations.map((o) =>
+    input.obligationIds.includes(o.obligationId)
+      ? { ...o, status: "WAIVED_BY_AUTHORIZED_EXCEPTION" as const }
+      : o,
+  );
+  const nextOutcome = deriveAssuranceOutcome(nextObligations, nextExceptions, record.policy, now);
+  const nextRecord: ChangeRecord = {
+    ...record,
+    obligations: nextObligations,
+    exceptions: nextExceptions,
+    outcome: nextOutcome,
+    updatedAt: now,
+  };
+
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO authorized_exceptions(
+          exception_id, workspace_id, assessment_id, authorized_by, reason, scope,
+          policy_fingerprint, obligation_ids_json, created_at, expires_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .bind(
+        exc.exceptionId,
+        workspaceId,
+        assessmentId,
+        exc.authorizedBy,
+        exc.reason,
+        exc.scope,
+        exc.policyFingerprint,
+        JSON.stringify(exc.obligationIds),
+        exc.createdAt,
+        exc.expiresAt,
+      ),
+    db
+      .prepare(
+        "UPDATE change_records SET outcome=?, record_json=?, updated_at=? WHERE workspace_id=? AND assessment_id=?",
+      )
+      .bind(nextOutcome, JSON.stringify(nextRecord), now, workspaceId, assessmentId),
+    db
+      .prepare(
+        `INSERT INTO assessment_events(
+          event_id, workspace_id, assessment_id, event_type, actor, details_json, created_at
+        ) VALUES(?,?,?,?,?,?,?)`,
+      )
+      .bind(
+        randomId("evt"),
+        workspaceId,
+        assessmentId,
+        "EXCEPTION_AUTHORIZED",
+        actorIdentity,
+        JSON.stringify({ exceptionId: exc.exceptionId, outcome: nextOutcome }),
+        now,
+      ),
+  ]);
+
+  return nextRecord;
+}

@@ -42,6 +42,8 @@ Base commit on `origin/main`: `bdf55cf54e882148e936a080f2927c2043ce4842`
 - **Stage 2**: Engineering contract registry & OpenAPI compatibility engine implemented (`448c77c`).
 - **Stage 3**: Cross-system impact engine implemented (`9655aa4`).
 - **Stage 4**: Assurance compiler and proof obligations implemented (`432d9f6`).
-- **Stage 5**: Validation adapters and evidence binding implemented:
-  - Core: `packages/core/src/validation-adapters.mjs` + `.d.mts` (`evaluateEvidenceForObligation`, `OPENAPI_COMPATIBILITY_ADAPTER`, `meetsTrustThreshold`). Enforces exact commit/worktree/policy binding and trust hierarchy (`LOCAL_PROVISIONAL < HOSTED_UNATTESTED < HOSTED_ATTESTED`), keeping execution state separate from engineering claim.
-  - Tests: `tests/unit/validation-adapters.test.ts` (3/3). Next: Stage 6 (Change Record assurance cases).
+- **Stage 5**: Validation adapters and evidence binding implemented (`2559f90`).
+- **Stage 6**: Change Record assurance cases implemented:
+  - Persistence & Service: `migrations/0028_change_records.sql`, `worker/services/change-record-service.ts` (`createChangeAssessment`, `submitEvidenceToAssessment`, `grantAuthorizedException`, `getRepositoryAssurancePolicy`, `setRepositoryAssurancePolicy`), `worker/api/routes/assessments.ts` (`/api/assessments`, `/api/assessments/:id`, `/api/assessments/:id/evidence`, `/api/assessments/:id/exceptions`, `/api/repositories/:id/assurance-policy`).
+  - Immutable history (`superseded_by_assessment_id`), strict evidence binding, agent vs maintainer exception/policy isolation.
+  - Tests: `tests/integration/change-records.test.ts` (1/1 covering End-to-End Acceptance Scenarios A, B, C, D, E). Next: Stage 7 (Composition assurance and merge queue).
