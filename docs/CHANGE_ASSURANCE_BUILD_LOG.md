@@ -38,8 +38,9 @@ Base commit on `origin/main`: `bdf55cf54e882148e936a080f2927c2043ce4842`
 
 ### Checkpoints
 - **Stage 0**: Baseline audited, branch `feat/change-assurance` created, build log initialized.
-- **Stage 1**: System intelligence & snapshot foundations implemented:
-  - Contracts: `shared/contracts/system-graph.ts` (typed entities, typed relationships, provenance categories, relationship states, immutable snapshots, coverage, diff, graph query).
-  - Core: `packages/core/src/system-graph.mjs` + `.d.mts` (deterministic snapshot builder consuming `repository-index.mjs`, multi-repo workspace merge, incremental updates, snapshot diffs, bounded paginated graph queries).
-  - Persistence & API: `migrations/0026_system_graph.sql`, `worker/services/system-graph-service.ts`, `worker/api/routes/system-graph.ts` (`POST /api/system/snapshots`, `GET /api/system/snapshots/latest`, `GET /api/system/snapshots/diff`, `GET /api/system/snapshots/:snapshotId`, `GET /api/system/graph/query`).
-  - Tests: `tests/unit/system-graph.test.ts` (4/4), `tests/integration/system-graph.test.ts` (1/1). Next: Stage 2 (Engineering contract registry & OpenAPI compatibility).
+- **Stage 1**: System intelligence & snapshot foundations implemented (`4288d87`).
+- **Stage 2**: Engineering contract registry & OpenAPI compatibility engine implemented:
+  - Contracts: `shared/contracts/contracts-registry.ts` (contract types, approval statuses, directional compatibility policies, findings, assessments).
+  - Core: `packages/core/src/contract-compatibility.mjs` + `.d.mts` (OpenAPI 3.x & JSON Schema normalizer, local `$ref` resolution, semantic directional compatibility, fail-closed on invalid specs and unsupported features, extensible adapter registry).
+  - Persistence & API: `migrations/0027_contracts_registry.sql`, `worker/services/contract-registry-service.ts`, `worker/api/routes/contracts.ts` (`/api/contracts`, `/api/contracts/:id/approval`, `/api/contracts/:id/compatibility`), enforcing agent vs maintainer approval boundaries.
+  - Tests: `tests/unit/contract-compatibility.test.ts` (12/12), `tests/integration/contracts-registry.test.ts` (1/1). Next: Stage 3 (Cross-system impact engine).
