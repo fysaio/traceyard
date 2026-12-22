@@ -9,11 +9,14 @@ Base commit on `origin/main`: `bdf55cf54e882148e936a080f2927c2043ce4842`
 - `npm run lint`: **PASS** (exit 0; note: must not run concurrently with `test:unit` because `test:unit` creates/deletes `.traceyard-package-*` temp directories).
 - `npm run typecheck`: **PASS** (exit 0).
 - `npm run test:integration`: **PASS** (17/17 test files, 142/142 tests).
-- `npm run test:unit`: **26/33 files passed, 7 failed** (254 passed, 13 failed, 3 skipped out of 270 tests). Pre-existing failures on Windows host:
-  - `tests/unit/local-evidence.test.ts` (2 failed: symlink handling in working-tree snapshots)
-  - `tests/unit/cli-setup.test.ts` (1 failed: pnpm workspace setup test)
-  - `tests/unit/request-runner.test.ts` (2 failed: app port listen timeout in 30s)
-  - `tests/unit/telemetry-relay.test.ts` (2 failed: `.env.traceyard` local run timeout/fetch)
+- `npm run test:unit`: **26/33 files passed, 7 failed** (254 passed, 13 failed, 3 skipped out of 270 tests). Pre-existing failures on Windows host (recorded from `steps/9/output.txt`):
+  - `tests/unit/agent-runner.test.ts` (2 failed): `runs real project checks and reports SUCCEEDED using the local runner with actual spans`; `runs real project checks and reports FAILED using the local runner with actual spans`
+  - `tests/unit/cli-mcp.test.ts` (3 failed): `traceyard mcp > runs the whole loop: reproduce, check, verify, guard`; `traceyard mcp > persists discover, plan, run, inspect and verify without re-entering test identifiers`; `dependency cache > installs a lockfile's dependencies once and reuses them at other commits`
+  - `tests/unit/cli-setup.test.ts` (1 failed): `traceyard setup > sets up the pnpm workspace from #83 and reaches exact-commit verified-fix evidence`
+  - `tests/unit/cli.test.ts` (1 failed): `dependencies at an exact commit > links the clone's node_modules when the lockfile matches, and cleanup never deletes them`
+  - `tests/unit/local-evidence.test.ts` (2 failed): `working-tree snapshots > hashes generated dependency symlinks without following them`; `working-tree snapshots > preserves unusual names and safely fingerprints dangling links`
+  - `tests/unit/request-runner.test.ts` (2 failed): `executes a saved HTTP request against a real application with verdict true`; `executes a saved HTTP request against a real application with verdict false`
+  - `tests/unit/telemetry-relay.test.ts` (2 failed): `repository .env.traceyard > supplies only connection settings to a local run`; `repository .env.traceyard > does not override settings already in the environment`
 - `npm run build` & `npm run build:managed`: running/verified at baseline.
 
 ### Architecture Map: Existing vs. Target
@@ -101,6 +104,20 @@ Base commit on `origin/main`: `bdf55cf54e882148e936a080f2927c2043ce4842`
       7. `tests/unit/local-evidence.test.ts` > `working-tree snapshots > preserves unusual names and safely fingerprints dangling links` *(in Stage 0 baseline)*
       8. `tests/unit/request-runner.test.ts` > `executes a saved HTTP request against a real application with verdict false` *(in Stage 0 baseline)*
       9. `tests/unit/telemetry-relay.test.ts` > `repository .env.traceyard > does not override settings already in the environment` *(in Stage 0 baseline)*
+    - Browser/E2E (`npm run test:e2e`, `playwright.investigations.config.ts`): **Not run**.
+- **Hardening Pass 5**:
+  - **Exact merge-group revision pinning** (`worker/services/merge-group-service.ts`): verifies `pr.head.sha` is present in `rangeCommitSet` (`base_sha...head_sha`). If a PR advanced after merge-group creation (even while retaining queued commits in its history), fails closed (`INSUFFICIENT_EVIDENCE`, `BLOCKED`, `membershipComplete: false`, `action_required`) without fetching files/contracts from the newer PR head.
+  - **Mandatory project-scoped graph snapshot** (`worker/services/change-record-service.ts`, `worker/services/merge-group-service.ts`): `assessAndSaveComposition` resolves `projectId` strictly within `workspaceId`, scopes `listContracts` (with `rawSpec`) and `merge_group_events` lookups to `(workspaceId, projectId)`, rejects cross-project `snapshotId` (`404`), defaults to `verification.snapshotId` or latest project snapshot when `snapshotId` is omitted, and fails closed (`INSUFFICIENT_EVIDENCE`) if the snapshot is missing or truncated.
+  - **Verification (Hardening Pass 5)**:
+    - `npm run lint`: **PASS**.
+    - `npm run typecheck`, `npm run build`, `npm run build:managed`: **PASS**.
+    - `npm run test:integration` (including `assurance-hardening-pass5.test.ts`): **28/28 files, 166/166 tests PASS**.
+    - Complete unit suite (`npm run test:unit`): **36/40 files passed, 4 failed** (291 passed, 5 failed, 3 skipped / 299 total). All 5 failing tests are a strict subset of the Stage 0 baseline (`bdf55cf5`, 13 failed across 7 files) on this same Windows host (0 new regressions):
+      1. `tests/unit/cli-mcp.test.ts` > `dependency cache > installs a lockfile's dependencies once and reuses them at other commits` *(in Stage 0 baseline)*
+      2. `tests/unit/cli-setup.test.ts` > `traceyard setup > sets up the pnpm workspace from #83 and reaches exact-commit verified-fix evidence` *(in Stage 0 baseline)*
+      3. `tests/unit/cli.test.ts` > `dependencies at an exact commit > links the clone's node_modules when the lockfile matches, and cleanup never deletes them` *(in Stage 0 baseline)*
+      4. `tests/unit/local-evidence.test.ts` > `working-tree snapshots > hashes generated dependency symlinks without following them` *(in Stage 0 baseline)*
+      5. `tests/unit/local-evidence.test.ts` > `working-tree snapshots > preserves unusual names and safely fingerprints dangling links` *(in Stage 0 baseline)*
     - Browser/E2E (`npm run test:e2e`, `playwright.investigations.config.ts`): **Not run**.
 
 ### Known Remaining Items (Future Iterations)

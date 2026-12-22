@@ -771,7 +771,13 @@ export async function verifyCombinedChangeRecord(
   workspaceId: string,
   repositoryOrProjectId: string,
   mergeGroupCommit: string,
-): Promise<{ verified: boolean; assessmentId: string | null; reason: string }> {
+): Promise<{
+  verified: boolean;
+  assessmentId: string | null;
+  snapshotId: string | null;
+  projectId: string | null;
+  reason: string;
+}> {
   const row = await db
     .prepare(
       `SELECT assessment_id, project_id, superseded_by_assessment_id, record_json
@@ -791,6 +797,8 @@ export async function verifyCombinedChangeRecord(
     return {
       verified: false,
       assessmentId: null,
+      snapshotId: null,
+      projectId: null,
       reason: `No ChangeRecord found for combined commit ${mergeGroupCommit}.`,
     };
   }
@@ -798,6 +806,8 @@ export async function verifyCombinedChangeRecord(
     return {
       verified: false,
       assessmentId: row.assessment_id,
+      snapshotId: null,
+      projectId: row.project_id,
       reason: `Combined-revision assessment ${row.assessment_id} was superseded by ${row.superseded_by_assessment_id}.`,
     };
   }
@@ -809,6 +819,8 @@ export async function verifyCombinedChangeRecord(
     return {
       verified: false,
       assessmentId: row.assessment_id,
+      snapshotId: null,
+      projectId: row.project_id,
       reason: "Combined-revision ChangeRecord has malformed JSON.",
     };
   }
@@ -818,6 +830,8 @@ export async function verifyCombinedChangeRecord(
     return {
       verified: false,
       assessmentId: row.assessment_id,
+      snapshotId: null,
+      projectId: row.project_id,
       reason: "Combined-revision ChangeRecord failed schema validation.",
     };
   }
@@ -831,6 +845,8 @@ export async function verifyCombinedChangeRecord(
     return {
       verified: false,
       assessmentId: record.assessmentId,
+      snapshotId: record.snapshotId,
+      projectId: row.project_id,
       reason: "Combined-revision ChangeRecord does not match exact non-provisional commit.",
     };
   }
@@ -838,6 +854,8 @@ export async function verifyCombinedChangeRecord(
     return {
       verified: false,
       assessmentId: record.assessmentId,
+      snapshotId: record.snapshotId,
+      projectId: row.project_id,
       reason: "Combined-revision ChangeRecord has no compiled obligations.",
     };
   }
@@ -854,6 +872,8 @@ export async function verifyCombinedChangeRecord(
     return {
       verified: false,
       assessmentId: record.assessmentId,
+      snapshotId: record.snapshotId,
+      projectId: row.project_id,
       reason: `Combined-revision assessment is stale: ${staleCheck.staleReasons.join(" ") || "inputs changed."}`,
     };
   }
@@ -886,6 +906,8 @@ export async function verifyCombinedChangeRecord(
     return {
       verified: false,
       assessmentId: record.assessmentId,
+      snapshotId: record.snapshotId,
+      projectId: row.project_id,
       reason: `Combined-revision obligations re-evaluated to ${reDerivedOutcome}.`,
     };
   }
@@ -893,6 +915,8 @@ export async function verifyCombinedChangeRecord(
   return {
     verified: true,
     assessmentId: record.assessmentId,
+    snapshotId: record.snapshotId,
+    projectId: row.project_id,
     reason: "Combined-revision ChangeRecord verified.",
   };
 }
@@ -908,23 +932,47 @@ export async function assessAndSaveComposition(
     candidates: CompositionCandidate[];
   },
 ): Promise<CompositionAssessment> {
-  const snapshot = input.snapshotId
-    ? await getSystemSnapshot(db, workspaceId, input.snapshotId)
-    : null;
-  const contracts = await listContracts(db, workspaceId);
   const now = nowIso();
 
-  // Derive authoritative constituent candidates from persisted merge_group_events if available.
+  // Resolve projectId strictly within workspaceId
+  const projRow = await db
+    .prepare(
+      `SELECT p.id AS project_id
+       FROM projects p
+       LEFT JOIN project_repositories r ON r.project_id = p.id
+       WHERE p.owner_user_id=? AND (p.id=? OR CAST(r.repository_id AS TEXT)=?)
+       LIMIT 1`,
+    )
+    .bind(workspaceId, input.repositoryId, input.repositoryId)
+    .first<{ project_id: string }>();
+  const projectId = projRow?.project_id ?? input.repositoryId;
+
+  // Scope contracts strictly to this project
+  const contracts = await listContracts(db, workspaceId, undefined, projectId);
+  const contractsWithRaw: Array<EngineeringContractRecord & { rawSpec?: unknown }> = [];
+  for (const c of contracts) {
+    const verId = c.approvedVersionId ?? c.latestVersionId;
+    const verRow = await db
+      .prepare("SELECT raw_spec_json FROM contract_versions WHERE workspace_id=? AND version_id=?")
+      .bind(workspaceId, verId)
+      .first<{ raw_spec_json: string }>();
+    contractsWithRaw.push({
+      ...c,
+      ...(verRow ? { rawSpec: JSON.parse(verRow.raw_spec_json) } : {}),
+    });
+  }
+
+  // Derive authoritative constituent candidates from persisted merge_group_events scoped to this project.
   const mgRow = await db
     .prepare(
       `SELECT m.candidates_json, m.membership_complete
        FROM merge_group_events m
        JOIN project_repositories r ON r.repository_id = m.repository_id
        JOIN projects p ON p.id = r.project_id
-       WHERE p.owner_user_id=? AND (r.project_id=? OR m.repository_id=?) AND m.head_sha=?
+       WHERE p.owner_user_id=? AND r.project_id=? AND m.head_sha=?
        ORDER BY m.created_at DESC LIMIT 1`,
     )
-    .bind(workspaceId, input.repositoryId, input.repositoryId, input.mergeGroupCommit)
+    .bind(workspaceId, projectId, input.mergeGroupCommit)
     .first<{ candidates_json: string | null; membership_complete: number }>();
 
   let effectiveCandidates = input.candidates;
@@ -954,18 +1002,47 @@ export async function assessAndSaveComposition(
   const verification = await verifyCombinedChangeRecord(
     db,
     workspaceId,
-    input.repositoryId,
+    projectId,
     input.mergeGroupCommit,
   );
+
+  // Resolve mandatory project-scoped SystemSnapshot
+  const targetSnapshotId = input.snapshotId ?? verification.snapshotId ?? undefined;
+  let snapshot;
+  if (input.snapshotId) {
+    // Explicit caller snapshotId must belong to this workspace + project (throws 404 if cross-project)
+    snapshot = await getSystemSnapshot(db, workspaceId, input.snapshotId, projectId);
+    if (verification.verified && verification.snapshotId && input.snapshotId !== verification.snapshotId) {
+      incompleteCoverageReasons.push(
+        `Supplied snapshot (${input.snapshotId}) does not match verified ChangeRecord snapshot (${verification.snapshotId}).`,
+      );
+    }
+  } else {
+    try {
+      snapshot = await getSystemSnapshot(db, workspaceId, targetSnapshotId, projectId);
+    } catch {
+      snapshot = null;
+    }
+  }
+
+  if (!snapshot) {
+    incompleteCoverageReasons.push(
+      "Required project system snapshot is unavailable; graph analysis cannot be skipped.",
+    );
+  } else if (snapshot.coverage?.truncated) {
+    incompleteCoverageReasons.push(
+      "Project system snapshot is truncated; complete graph analysis is unavailable.",
+    );
+  }
 
   const assessment = compositionAssessmentSchema.parse(
     assessComposition({
       workspaceId,
-      repositoryId: input.repositoryId,
+      repositoryId: projectId,
       mergeGroupCommit: input.mergeGroupCommit,
       baseCommit: input.baseCommit ?? null,
       candidates: effectiveCandidates,
-      baseContracts: contracts,
+      baseContracts: contractsWithRaw,
       snapshot,
       combinedVerified: verification.verified && incompleteCoverageReasons.length === 0,
       incompleteCoverageReasons,

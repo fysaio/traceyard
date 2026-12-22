@@ -266,6 +266,7 @@ export async function processMergeGroupEvent(
   // 3. Fetch constituent PR metadata, commits, paginated changed files, and contract deltas.
   const candidates: CompositionCandidate[] = [];
   const coveredCommitShas = new Set<string>();
+  const rangeCommitSet = new Set(rangeCommits.map((c) => c.sha));
 
   for (const assoc of associatedPulls) {
     const prNum = assoc.number;
@@ -280,6 +281,12 @@ export async function processMergeGroupEvent(
       if (assoc.head?.sha && pr.head.sha !== assoc.head.sha) {
         incompleteReasons.push(
           `PR #${prNum} head SHA changed (${pr.head.sha}) from associated PR SHA (${assoc.head.sha}).`,
+        );
+        continue;
+      }
+      if (rangeCommits.length > 0 && !rangeCommitSet.has(pr.head.sha)) {
+        incompleteReasons.push(
+          `PR #${prNum} head SHA (${pr.head.sha}) is not in merge-group commit range ${mg.base_sha}...${mg.head_sha}; PR advanced after merge-group creation.`,
         );
         continue;
       }
@@ -402,6 +409,22 @@ export async function processMergeGroupEvent(
     }
   }
 
+  let snapshot;
+  try {
+    snapshot = await getSystemSnapshot(env.DB, repo.owner_user_id, undefined, repo.project_id);
+  } catch {
+    snapshot = null;
+  }
+  if (!snapshot) {
+    incompleteReasons.push(
+      "Required project system snapshot is unavailable; graph analysis cannot be skipped.",
+    );
+  } else if (snapshot.coverage?.truncated) {
+    incompleteReasons.push(
+      "Project system snapshot is truncated; complete graph analysis is unavailable.",
+    );
+  }
+
   const membershipComplete = incompleteReasons.length === 0 && candidates.length > 0;
 
   // 5. Independently validate combined-revision ChangeRecord (never trust raw outcome column)
@@ -421,13 +444,6 @@ export async function processMergeGroupEvent(
       : combinedVerification.reason;
 
   if (candidates.length > 0) {
-    let snapshot;
-    try {
-      snapshot = await getSystemSnapshot(env.DB, repo.owner_user_id, undefined, repo.project_id);
-    } catch {
-      snapshot = null;
-    }
-
     const assessment = compositionAssessmentSchema.parse(
       assessComposition({
         workspaceId: repo.owner_user_id,
