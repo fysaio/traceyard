@@ -170,3 +170,16 @@ Base commit on `origin/main`: `bdf55cf54e882148e936a080f2927c2043ce4842`
     - Full integration suite: **29/29 files, 175/175 tests PASS**.
     - `npm run typecheck`, `npm run build`, and `npm run build:managed`: **BLOCKED by pre-existing type errors** in `tests/integration/assurance-hardening.test.ts` and `tests/integration/merge-group.test.ts` (`Env.GITHUB_APP_WEBHOOK_SECRET` is absent from generated `Env`).
     - Full unit suite with one worker: **40/40 files, 299/299 tests PASS**.
+
+
+- **Finalization Race, OAuth, and Self-hosted Build Correction** (working tree after `e19e9a5`):
+  - **Authoritative Check Run reconciliation** (`worker/services/merge-group-service.ts`): when a finalizer loses `UPDATE ... WHERE status='ASSESSING'`, it now rereads the authoritative `merge_group_events` row and maps its persisted `(status, outcome)` to the Check Run (`success` for `COMPLETED/SATISFIED` and `COMPLETED/AUTHORIZED_EXCEPTION`, `failure` for `FAILED/VIOLATION`, `action_required` for `BLOCKED` or `INSUFFICIENT_EVIDENCE`, `cancelled` for `CANCELLED`, and `in_progress` for an assessing row). It no longer blindly publishes cancellation.
+  - **Deterministic concurrency regression** (`tests/integration/aggregate-merge-group.test.ts`): two finalizers are held after both Check Run PATCH requests are reached and before either conditional database update continues; exactly one finalizer wins, the event persists `COMPLETED/SATISFIED`, and the final Check Run remains `completed/success` rather than `cancelled`.
+  - **OAuth tool visibility** (`tests/acceptance/oauth.spec.ts`): assurance tools remain discoverable before project access so clients can inspect capabilities and receive the browser access URL; the acceptance test now expects the complete 10-tool catalog before and after access. Tool calls still return `PROJECT_ACCESS_REQUIRED` until explicit project permission is granted, preserving scope and project enforcement.
+  - **Webhook-secret typing** (`tests/env.d.ts`): added the optional test Env declaration used by integration webhook fixtures. This was proven PR-specific: `origin/main` at `bdf55cf54e882148e936a080f2927c2043ce4842` ran `npm run build` successfully, while PR-only integration references caused the generated-Env errors.
+  - **Verification**:
+    - Aggregate merge-group integration suite: **9/9 tests PASS**, including the deterministic concurrent-finalization regression.
+    - Full `npm test`: **PASS**; integration summary **29/29 files, 175/175 tests PASS**.
+    - `npm run typecheck`, `npm run build`, and `npm run build:managed`: **PASS**.
+    - Local Docker image build: **not runnable in this sandbox because the Docker CLI is unavailable**; the prior CI failure was at the webhook-secret type errors, now fixed by the test Env declaration.
+    - GitHub Actions run `51102403223`: `validate`, browser E2E, packaged runner smoke tests, Windows, and offline replay passed; the two failures were the now-addressed webhook-secret build typing failure in `Self-hosted image and npm package` and the stale three-tool OAuth assertion in `Investigation browser journeys`. A fresh complete workflow rerun is required after pushing this correction and must be inspected before considering merge.

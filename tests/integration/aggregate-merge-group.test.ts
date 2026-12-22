@@ -1464,6 +1464,7 @@ describe("Aggregate-first composition assurance", () => {
       const checkLog: Array<{ method: string; status: string; conclusion?: string }> = [];
       let injectDestroyDuringCheckPatch = false;
       let failNextCheckPatch = false;
+      let finalizationBarrier: { count: number; resolveReached: () => void; release: () => void; released: Promise<void> } | null = null;
 
       const mockFetch: typeof fetch = async (input, init) => {
         const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -1485,6 +1486,11 @@ describe("Aggregate-first composition assurance", () => {
           }
           const body = JSON.parse(String(init?.body)) as { status: string; conclusion?: string };
           checkLog.push({ method: init?.method ?? "POST", status: body.status, conclusion: body.conclusion });
+          if (finalizationBarrier && init?.method === "PATCH") {
+            finalizationBarrier.count += 1;
+            if (finalizationBarrier.count === 2) finalizationBarrier.resolveReached();
+            await finalizationBarrier.released;
+          }
           return new Response(JSON.stringify({ id: 801 }), { status: 200 });
         }
         if (u.includes("/commits/") && u.includes("/pulls")) return new Response(JSON.stringify([]), { status: 200 });
@@ -1599,7 +1605,43 @@ describe("Aggregate-first composition assurance", () => {
       expect(expFin.finalized).toBe(false);
       expect(expFin.outcome).toBe("INSUFFICIENT_EVIDENCE");
 
-      // C. Concurrent destroyed during finalization + late evidence + failed Check Run update
+      // C. Both finalizers reach GitHub before one wins the conditional database update.
+      const headShaConcurrent = "4".repeat(40);
+      const mgConcurrent = await processMergeGroupEvent(
+        ghEnv,
+        { action: "checks_requested", repository: { id: repoNumericId }, merge_group: { head_sha: headShaConcurrent, base_sha: baseSha } },
+        mockFetch,
+      );
+      const recConcurrent = await getChangeRecord(env.DB, user.userId, mgConcurrent.assessmentId!, user.projectId);
+      const concurrentObl = recConcurrent.obligations[0]!;
+      const { envelope: concurrentEnv } = OPENAPI_COMPATIBILITY_ADAPTER.execute({
+        obligation: concurrentObl, baseSpec, candidateSpec: compatSpec, repositoryId: user.projectId,
+        runId: "run_concurrent", requestId: "req_concurrent", source: "HOSTED_ATTESTED",
+      });
+      await submitEvidenceToAssessment(env.DB, user.userId, mgConcurrent.assessmentId!, "supervisor", concurrentEnv,
+        concurrentObl.obligationId, { trustedSupervisor: true, projectId: user.projectId });
+      let resolveReached!: () => void;
+      let resolveReleased!: () => void;
+      const reached = new Promise<void>((resolve) => (resolveReached = resolve));
+      const released = new Promise<void>((resolve) => (resolveReleased = resolve));
+      finalizationBarrier = { count: 0, resolveReached, release: resolveReleased, released };
+      const concurrentFinalizers = Promise.all([
+        finalizeMergeGroupAssessment(ghEnv, user.userId, mgConcurrent.assessmentId!, mockFetch),
+        finalizeMergeGroupAssessment(ghEnv, user.userId, mgConcurrent.assessmentId!, mockFetch),
+      ]);
+      await reached;
+      expect(finalizationBarrier.count).toBe(2);
+      finalizationBarrier.release();
+      const concurrentResults = await concurrentFinalizers;
+      finalizationBarrier = null;
+      expect(concurrentResults.filter((result) => result.finalized)).toHaveLength(1);
+      const concurrentRow = await env.DB.prepare("SELECT status, outcome, check_run_id FROM merge_group_events WHERE event_id=?")
+        .bind(mgConcurrent.eventId).first<{ status: string; outcome: string; check_run_id: number }>();
+      expect(concurrentRow).toMatchObject({ status: "COMPLETED", outcome: "SATISFIED", check_run_id: 801 });
+      expect(checkLog.at(-1)).toEqual({ method: "PATCH", status: "completed", conclusion: "success" });
+      expect(checkLog.slice(-2).every((entry) => entry.conclusion !== "cancelled")).toBe(true);
+
+      // D. Concurrent destroyed during finalization + late evidence + failed Check Run update
       const headShaRace = "3".repeat(40);
       const mgRace = await processMergeGroupEvent(
         ghEnv,

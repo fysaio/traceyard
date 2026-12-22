@@ -98,6 +98,43 @@ async function upsertGitHubCheckRun(
   }
 }
 
+type PersistedMergeGroupState = { status: string; outcome: string | null; check_run_id: number | null };
+
+function checkRunBodyForPersistedMergeGroup(
+  state: PersistedMergeGroupState,
+  headSha: string,
+  externalId: string,
+): Parameters<typeof upsertGitHubCheckRun>[4] {
+  if (state.status === "CANCELLED") {
+    return {
+      head_sha: headSha, status: "completed", conclusion: "cancelled", external_id: externalId,
+      output: { title: "Traceyard Merge Group: Cancelled", summary: `Merge group for ${headSha} was cancelled.` },
+    };
+  }
+  if (state.status === "COMPLETED" && (state.outcome === "SATISFIED" || state.outcome === "AUTHORIZED_EXCEPTION")) {
+    return {
+      head_sha: headSha, status: "completed", conclusion: "success", external_id: externalId,
+      output: { title: `Traceyard Merge Group: ${state.outcome}`, summary: `Aggregate revision ${headSha} was accepted by the persisted ${state.outcome} outcome.` },
+    };
+  }
+  if (state.status === "FAILED" && state.outcome === "VIOLATION") {
+    return {
+      head_sha: headSha, status: "completed", conclusion: "failure", external_id: externalId,
+      output: { title: "Traceyard Merge Group: VIOLATION", summary: `Aggregate revision ${headSha} was persisted with an engineering violation.` },
+    };
+  }
+  if (state.status === "BLOCKED" || state.outcome === "INSUFFICIENT_EVIDENCE") {
+    return {
+      head_sha: headSha, status: "completed", conclusion: "action_required", external_id: externalId,
+      output: { title: "Traceyard Merge Group: INSUFFICIENT_EVIDENCE", summary: `Aggregate revision ${headSha} remains blocked because evidence is insufficient.` },
+    };
+  }
+  return {
+    head_sha: headSha, status: "in_progress", external_id: externalId,
+    output: { title: "Traceyard Merge Group: Assessing", summary: `Aggregate revision ${headSha} remains under assessment.` },
+  };
+}
+
 async function fetchOptionalPrAttribution(
   env: Env,
   installationId: number,
@@ -1172,27 +1209,23 @@ export async function finalizeMergeGroupAssessment(
     .run();
 
   if ((updateRes.meta?.changes ?? 0) === 0) {
-    // Lost race against destroyed -> reconcile Check Run to cancelled and never mark composition SATISFIED
-    if (mgRow.installation_id && checkRunId) {
+    // Re-read the winner before publishing anything to GitHub; it may have completed successfully, failed, or been cancelled.
+    const authoritative = await env.DB.prepare(
+      "SELECT status, outcome, check_run_id FROM merge_group_events WHERE event_id=?",
+    ).bind(mgRow.event_id).first<PersistedMergeGroupState>();
+    const persisted = authoritative ?? { status: mgRow.status, outcome: mgRow.outcome, check_run_id: mgRow.check_run_id };
+    const authoritativeCheckRunId = persisted.check_run_id ?? checkRunId;
+    if (mgRow.installation_id && authoritativeCheckRunId) {
       await upsertGitHubCheckRun(
         env,
         mgRow.installation_id,
         mgRow.full_name,
-        checkRunId,
-        {
-          head_sha: mgRow.head_sha,
-          status: "completed",
-          conclusion: "cancelled",
-          external_id: mgRow.composition_id ?? assessmentId,
-          output: {
-            title: "Traceyard Merge Group: Cancelled",
-            summary: `Merge group for ${mgRow.head_sha} was destroyed.`,
-          },
-        },
+        authoritativeCheckRunId,
+        checkRunBodyForPersistedMergeGroup(persisted, mgRow.head_sha, mgRow.composition_id ?? assessmentId),
         fetcher,
       );
     }
-    return { finalized: false, status: "CANCELLED", outcome: "INSUFFICIENT_EVIDENCE", checkRunId };
+    return { finalized: false, status: persisted.status, outcome: persisted.outcome, checkRunId: authoritativeCheckRunId };
   }
 
   if (mgRow.composition_id && nextOutcome !== "INSUFFICIENT_EVIDENCE") {
