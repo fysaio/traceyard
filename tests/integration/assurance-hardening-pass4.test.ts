@@ -310,12 +310,30 @@ describe("Hardening Pass 4: authoritative composition inputs, real merge_group s
       user.projectA,
     );
 
+    const gitBlobSha = async (content: string) => {
+      const enc = new TextEncoder();
+      const body = enc.encode(content);
+      const hdr = enc.encode(`blob ${body.byteLength}\0`);
+      const buf = new Uint8Array(hdr.byteLength + body.byteLength);
+      buf.set(hdr, 0);
+      buf.set(body, hdr.byteLength);
+      const dig = await crypto.subtle.digest("SHA-1", buf);
+      return [...new Uint8Array(dig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    };
+
+    const compatChangedSpec = structuredClone(baseSpec);
+    (compatChangedSpec.paths["/items"].get.responses["200"].content["application/json"].schema
+      .properties as Record<string, unknown>).note = { type: "string" };
+    const breakingSpec = structuredClone(baseSpec);
+    delete (breakingSpec.paths["/items"].get.responses["200"].content["application/json"].schema
+      .properties as Record<string, unknown>).id;
+
     const postedChecks: Array<{ head_sha: string; status?: string; conclusion?: string }> = [];
     const baseSha = "0".repeat(40);
     const baseTreeSha = "a".repeat(40);
-    const baseBlobSha = "b".repeat(40);
-    const compatBlobSha = "c".repeat(40);
-    const breakingBlobSha = "d".repeat(40);
+    const baseBlobSha = await gitBlobSha(JSON.stringify(baseSpec));
+    const compatBlobSha = await gitBlobSha(JSON.stringify(compatChangedSpec));
+    const breakingBlobSha = await gitBlobSha(JSON.stringify(breakingSpec));
 
     const treeByHeadSha: Record<
       string,
@@ -327,7 +345,7 @@ describe("Hardening Pass 4: authoritative composition inputs, real merge_group s
     > = {};
     const blobsBySha: Record<string, unknown> = {
       [baseBlobSha]: baseSpec,
-      [compatBlobSha]: baseSpec,
+      [compatBlobSha]: compatChangedSpec,
     };
     let pullsResponse: Array<{ number: number; head?: { sha: string } }> = [];
 
@@ -552,9 +570,6 @@ describe("Hardening Pass 4: authoritative composition inputs, real merge_group s
 
     // 4. Incompatible contract in aggregate tree -> VIOLATION / failure
     const shaConflict = "6".repeat(40);
-    const breakingSpec = structuredClone(baseSpec);
-    delete (breakingSpec.paths["/items"].get.responses["200"].content["application/json"].schema
-      .properties as Record<string, unknown>).id;
     blobsBySha[breakingBlobSha] = breakingSpec;
     treeByHeadSha[shaConflict] = {
       headTreeSha: "e6".repeat(20),

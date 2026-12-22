@@ -30,6 +30,7 @@ export function assessComposition({
   baseContracts = [],
   snapshot = null,
   combinedVerified = false,
+  combinedOutcome = null,
   incompleteCoverageReasons = [],
   coverageLimitations = [],
   createdAt = new Date().toISOString(),
@@ -38,7 +39,12 @@ export function assessComposition({
   const allIncompleteReasons = [...(incompleteCoverageReasons ?? [])];
   const allCoverageLimitations = [...(coverageLimitations ?? [])];
 
-  if (!aggregateChangeSet && !hasCandidates && allIncompleteReasons.length === 0) {
+  if (
+    !aggregateChangeSet &&
+    !hasCandidates &&
+    allIncompleteReasons.length === 0 &&
+    allCoverageLimitations.length === 0
+  ) {
     throw new TypeError(
       "An aggregateChangeSet or at least one candidate change is required for composition assessment.",
     );
@@ -107,6 +113,12 @@ export function assessComposition({
         });
       }
     }
+  }
+
+  if (effectiveChangeSet.changedPaths.length === 0) {
+    allCoverageLimitations.push(
+      "Aggregate diff contains zero changed paths; empty merge-group diffs fail closed without an explicit no-op policy.",
+    );
   }
 
   // 2. Unsupported migration / schema surfaces must remain fail-closed until migration adapters exist
@@ -212,9 +224,10 @@ export function assessComposition({
           contractId: delta.contractId,
           affectedPaths,
         });
-      } else if (compat.outcome === "unsupported" || compat.outcome === "invalid") {
+      } else if (compat.outcome !== "compatible") {
+        // Handles "invalid_specification", "unsupported_feature", and any unrecognized outcome fail-closed
         allCoverageLimitations.push(
-          `Contract "${delta.contractName ?? delta.contractId}" compatibility check returned ${compat.outcome}: ${[...(compat.unsupportedFeatures ?? []), ...(compat.invalidReasons ?? [])].join("; ")}`,
+          `Contract "${delta.contractName ?? delta.contractId}" compatibility check returned ${compat.outcome}: ${[...(compat.unsupportedFeatures ?? []), ...(compat.invalidReasons ?? [])].join("; ") || "unrecognized or incomplete compatibility outcome."}`.slice(0, 500),
         );
       }
     }
@@ -226,7 +239,9 @@ export function assessComposition({
   const outcome = hasBreaking
     ? "VIOLATION"
     : !hasIncompleteCoverage && combinedVerified && conflicts.length === 0
-      ? "SATISFIED"
+      ? combinedOutcome === "AUTHORIZED_EXCEPTION"
+        ? "AUTHORIZED_EXCEPTION"
+        : "SATISFIED"
       : "INSUFFICIENT_EVIDENCE";
 
   const compositionId = `comp_${sha256(

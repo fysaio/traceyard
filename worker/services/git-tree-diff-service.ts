@@ -4,6 +4,17 @@ import { sha256Hex } from "../lib/crypto";
 
 const SHA40_RE = /^[a-f0-9]{40}$/;
 const REPO_NAME_RE = /^[^/\s]+\/[^/\s]+$/;
+export const MAX_AGGREGATE_CHANGED_PATHS = 25_000;
+const utf8Encoder = new TextEncoder();
+
+async function computeGitBlobSha1(bytes: Uint8Array): Promise<string> {
+  const header = utf8Encoder.encode(`blob ${bytes.byteLength}\0`);
+  const payload = new Uint8Array(header.byteLength + bytes.byteLength);
+  payload.set(header, 0);
+  payload.set(bytes, header.byteLength);
+  const digest = await crypto.subtle.digest("SHA-1", payload);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 export interface GitTreeEntry {
   path: string;
@@ -38,6 +49,7 @@ export interface AggregateTreeDiffBudgets {
   maxRequests?: number;
   maxDepth?: number;
   maxEntries?: number;
+  maxChangedPaths?: number;
   maxResponseBytes?: number;
   maxDurationMs?: number;
 }
@@ -169,18 +181,34 @@ async function fetchGitHubJson<T>(
     );
   }
 
-  const text = await response.text();
-  tracker.bytesRead += text.length;
-  if (text.length > tracker.maxResponseBytes || tracker.bytesRead > tracker.maxResponseBytes) {
+  const buf = await response.arrayBuffer();
+  const byteLen = buf.byteLength;
+  tracker.bytesRead += byteLen;
+  if (byteLen > tracker.maxResponseBytes || tracker.bytesRead > tracker.maxResponseBytes) {
     throw new TreeDiffBudgetOrIntegrityError(
       "BUDGET_EXCEEDED_BYTES",
       `Git tree traversal exceeded response-size budget (${tracker.maxResponseBytes} bytes).`,
     );
   }
+  if (Date.now() - tracker.startedAt > tracker.maxDurationMs) {
+    throw new TreeDiffBudgetOrIntegrityError(
+      "BUDGET_EXCEEDED_DURATION",
+      `Git tree traversal exceeded execution duration budget (${tracker.maxDurationMs}ms).`,
+    );
+  }
 
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(buf);
   try {
-    return JSON.parse(text) as T;
-  } catch {
+    const parsed = JSON.parse(text) as T;
+    if (Date.now() - tracker.startedAt > tracker.maxDurationMs) {
+      throw new TreeDiffBudgetOrIntegrityError(
+        "BUDGET_EXCEEDED_DURATION",
+        `Git tree traversal exceeded execution duration budget (${tracker.maxDurationMs}ms).`,
+      );
+    }
+    return parsed;
+  } catch (err) {
+    if (err instanceof TreeDiffBudgetOrIntegrityError) throw err;
     throw new TreeDiffBudgetOrIntegrityError(
       "MALFORMED_GITHUB_RESPONSE",
       `GitHub API response for ${path} was not valid JSON.`,
@@ -220,10 +248,10 @@ async function fetchCommitTreeSha(
     tracker,
     token,
   );
-  if (commit.sha && commit.sha !== commitSha) {
+  if (!commit.sha || commit.sha !== commitSha) {
     throw new TreeDiffBudgetOrIntegrityError(
       "INCONSISTENT_COMMIT_OBJECT",
-      `Commit object SHA mismatch: expected ${commitSha}, got ${commit.sha}.`,
+      `Commit object SHA missing or mismatched: expected ${commitSha}, got ${String(commit.sha)}.`,
     );
   }
   const treeSha = commit?.tree?.sha;
@@ -298,10 +326,10 @@ async function enumerateSubtreeNonRecursive(
     tracker,
     token,
   );
-  if (treeResp.sha && treeResp.sha !== treeSha) {
+  if (!treeResp.sha || treeResp.sha !== treeSha) {
     throw new TreeDiffBudgetOrIntegrityError(
       "INCONSISTENT_TREE_OBJECT",
-      `Tree object SHA mismatch: expected ${treeSha}, got ${treeResp.sha}.`,
+      `Tree object SHA missing or mismatched: expected ${treeSha}, got ${String(treeResp.sha)}.`,
     );
   }
   if (treeResp.truncated === true) {
@@ -362,10 +390,10 @@ async function fetchCompleteTreeManifest(
     tracker,
     token,
   );
-  if (recursiveResp.sha && recursiveResp.sha !== treeSha) {
+  if (!recursiveResp.sha || recursiveResp.sha !== treeSha) {
     throw new TreeDiffBudgetOrIntegrityError(
       "INCONSISTENT_TREE_OBJECT",
-      `Root tree SHA mismatch: expected ${treeSha}, got ${recursiveResp.sha}.`,
+      `Root tree SHA missing or mismatched: expected ${treeSha}, got ${String(recursiveResp.sha)}.`,
     );
   }
   if (!Array.isArray(recursiveResp.tree)) {
@@ -527,6 +555,14 @@ export async function fetchAggregateTreeDiff(
       });
     }
 
+    const maxChangedPaths = options.maxChangedPaths ?? MAX_AGGREGATE_CHANGED_PATHS;
+    if (entries.length > maxChangedPaths) {
+      throw new TreeDiffBudgetOrIntegrityError(
+        "BUDGET_EXCEEDED_CHANGED_PATHS",
+        `Aggregate tree diff exceeded changed-path limit (${entries.length} > ${maxChangedPaths}).`,
+      );
+    }
+
     const diffFingerprint = await sha256Hex(
       canonicalJson({
         repository,
@@ -615,14 +651,37 @@ export interface ImmutableBlobError {
 
 const LFS_POINTER_RE = /^version https:\/\/git-lfs\.github\.com\/spec\/v1\r?\noid sha256:[a-f0-9]{64}\r?\nsize \d+/m;
 
+export interface BlobFetchBudget {
+  requestsUsed: number;
+  bytesRead: number;
+  startedAt: number;
+  maxRequests: number;
+  maxBytes: number;
+  maxDurationMs: number;
+}
+
+export function createBlobFetchBudget(
+  overrides: Partial<Pick<BlobFetchBudget, "maxRequests" | "maxBytes" | "maxDurationMs">> = {},
+): BlobFetchBudget {
+  return {
+    requestsUsed: 0,
+    bytesRead: 0,
+    startedAt: Date.now(),
+    maxRequests: overrides.maxRequests ?? 100,
+    maxBytes: overrides.maxBytes ?? 25 * 1024 * 1024,
+    maxDurationMs: overrides.maxDurationMs ?? 20_000,
+  };
+}
+
 /**
- * Fetch an immutable Git blob by exact SHA, verify its identity, and classify binary/LFS payloads.
+ * Fetch an immutable Git blob by exact SHA, verify its identity and Git SHA-1 content hash,
+ * and classify binary/LFS payloads under explicit request, byte, and duration budgets.
  */
 export async function fetchImmutableGitBlob(
   fetcher: typeof fetch,
   repository: string,
   blobSha: string,
-  options: { token?: string; maxBytes?: number } = {},
+  options: { token?: string; maxBytes?: number; budget?: BlobFetchBudget } = {},
 ): Promise<ImmutableBlobResult | ImmutableBlobError> {
   if (!REPO_NAME_RE.test(repository) || !SHA40_RE.test(blobSha)) {
     return {
@@ -630,6 +689,25 @@ export async function fetchImmutableGitBlob(
       errorCode: "INVALID_BLOB_REQUEST",
       errorMessage: "Invalid repository or blob SHA.",
     };
+  }
+
+  const budget = options.budget;
+  if (budget) {
+    if (budget.requestsUsed >= budget.maxRequests) {
+      return {
+        ok: false,
+        errorCode: "BLOB_BUDGET_EXCEEDED_REQUESTS",
+        errorMessage: `Blob retrieval exceeded request budget (${budget.maxRequests}).`,
+      };
+    }
+    if (Date.now() - budget.startedAt > budget.maxDurationMs) {
+      return {
+        ok: false,
+        errorCode: "BLOB_BUDGET_EXCEEDED_DURATION",
+        errorMessage: `Blob retrieval exceeded execution duration budget (${budget.maxDurationMs}ms).`,
+      };
+    }
+    budget.requestsUsed += 1;
   }
 
   const maxBytes = options.maxBytes ?? 5 * 1024 * 1024;
@@ -662,8 +740,26 @@ export async function fetchImmutableGitBlob(
     };
   }
 
-  const rawText = await response.text();
-  if (rawText.length > maxBytes * 2) {
+  const buf = await response.arrayBuffer();
+  const responseBytes = buf.byteLength;
+  if (budget) {
+    budget.bytesRead += responseBytes;
+    if (budget.bytesRead > budget.maxBytes) {
+      return {
+        ok: false,
+        errorCode: "BLOB_BUDGET_EXCEEDED_BYTES",
+        errorMessage: `Blob retrieval exceeded byte budget (${budget.maxBytes} bytes).`,
+      };
+    }
+    if (Date.now() - budget.startedAt > budget.maxDurationMs) {
+      return {
+        ok: false,
+        errorCode: "BLOB_BUDGET_EXCEEDED_DURATION",
+        errorMessage: `Blob retrieval exceeded execution duration budget (${budget.maxDurationMs}ms).`,
+      };
+    }
+  }
+  if (responseBytes > maxBytes * 2) {
     return {
       ok: false,
       errorCode: "BLOB_TOO_LARGE",
@@ -671,6 +767,7 @@ export async function fetchImmutableGitBlob(
     };
   }
 
+  const rawText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(buf);
   let data: { sha?: string; encoding?: string; content?: string; size?: number };
   try {
     data = JSON.parse(rawText) as { sha?: string; encoding?: string; content?: string; size?: number };
@@ -682,11 +779,11 @@ export async function fetchImmutableGitBlob(
     };
   }
 
-  if (data.sha && data.sha !== blobSha) {
+  if (!data.sha || data.sha !== blobSha) {
     return {
       ok: false,
       errorCode: "BLOB_SHA_MISMATCH",
-      errorMessage: `Git blob SHA mismatch: expected ${blobSha}, got ${data.sha}.`,
+      errorMessage: `Git blob SHA missing or mismatched: expected ${blobSha}, got ${String(data.sha)}.`,
     };
   }
 
@@ -717,6 +814,23 @@ export async function fetchImmutableGitBlob(
       ok: false,
       errorCode: "BLOB_TOO_LARGE",
       errorMessage: `Git blob ${blobSha} decoded size (${bytes.length}) exceeded limit.`,
+    };
+  }
+
+  const recomputedSha = await computeGitBlobSha1(bytes);
+  if (recomputedSha !== blobSha) {
+    return {
+      ok: false,
+      errorCode: "BLOB_CONTENT_SHA_MISMATCH",
+      errorMessage: `Git blob ${blobSha} content SHA-1 mismatch (computed ${recomputedSha}).`,
+    };
+  }
+
+  if (budget && Date.now() - budget.startedAt > budget.maxDurationMs) {
+    return {
+      ok: false,
+      errorCode: "BLOB_BUDGET_EXCEEDED_DURATION",
+      errorMessage: `Blob retrieval exceeded execution duration budget (${budget.maxDurationMs}ms).`,
     };
   }
 

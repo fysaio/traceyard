@@ -12,6 +12,7 @@ import {
 } from "./change-record-service";
 import { listContracts } from "./contract-registry-service";
 import {
+  createBlobFetchBudget,
   fetchAggregateTreeDiff,
   fetchImmutableGitBlob,
   type AggregateTreeDiffEntry,
@@ -129,6 +130,7 @@ async function deriveContractDeltasFromTree(
   baseManifest: Map<string, GitTreeEntry>,
   headManifest: Map<string, GitTreeEntry>,
   diffEntries: AggregateTreeDiffEntry[],
+  maxConcurrency = 5,
 ): Promise<{
   contractDeltas: AggregateContractDelta[];
   coverageLimitations: string[];
@@ -137,6 +139,8 @@ async function deriveContractDeltasFromTree(
   const coverageLimitations: string[] = [];
   const diffByPath = new Map(diffEntries.map((e) => [e.path, e]));
   const registeredPaths = new Set<string>();
+  const blobBudget = createBlobFetchBudget();
+  const tasks: Array<() => Promise<void>> = [];
 
   for (const contract of contracts) {
     if (!contract.sourcePath) continue;
@@ -194,25 +198,30 @@ async function deriveContractDeltasFromTree(
 
     // Added contract
     if (!baseEntry && headEntry) {
-      const headBlob = await fetchImmutableGitBlob(fetcher, repository, headEntry.sha, { token });
-      if (!headBlob.ok || headBlob.isBinary || headBlob.isLfsPointer) {
-        coverageLimitations.push(
-          `Added contract "${contract.name}" at "${contract.sourcePath}" could not be read (${!headBlob.ok ? headBlob.errorMessage : headBlob.isLfsPointer ? "Git LFS pointer" : "binary file"}).`,
-        );
-        continue;
-      }
-      const parsedHead = parseJsonSpec(headBlob.text);
-      if (!parsedHead.ok) {
-        coverageLimitations.push(`Added contract "${contract.name}": ${parsedHead.reason}`);
-        continue;
-      }
-      contractDeltas.push({
-        contractId: contract.contractId,
-        contractName: contract.name,
-        contractType: contract.contractType,
-        sourcePath: contract.sourcePath,
-        changeKind: "added",
-        headSpec: parsedHead.spec,
+      tasks.push(async () => {
+        const headBlob = await fetchImmutableGitBlob(fetcher, repository, headEntry.sha, {
+          token,
+          budget: blobBudget,
+        });
+        if (!headBlob.ok || headBlob.isBinary || headBlob.isLfsPointer) {
+          coverageLimitations.push(
+            `Added contract "${contract.name}" at "${contract.sourcePath}" could not be read (${!headBlob.ok ? headBlob.errorMessage : headBlob.isLfsPointer ? "Git LFS pointer" : "binary file"}).`,
+          );
+          return;
+        }
+        const parsedHead = parseJsonSpec(headBlob.text);
+        if (!parsedHead.ok) {
+          coverageLimitations.push(`Added contract "${contract.name}": ${parsedHead.reason}`);
+          return;
+        }
+        contractDeltas.push({
+          contractId: contract.contractId,
+          contractName: contract.name,
+          contractType: contract.contractType,
+          sourcePath: contract.sourcePath ?? undefined,
+          changeKind: "added",
+          headSpec: parsedHead.spec,
+        });
       });
       continue;
     }
@@ -234,43 +243,49 @@ async function deriveContractDeltasFromTree(
         continue;
       }
 
-      const [baseBlob, headBlob] = await Promise.all([
-        fetchImmutableGitBlob(fetcher, repository, baseEntry.sha, { token }),
-        fetchImmutableGitBlob(fetcher, repository, headEntry.sha, { token }),
-      ]);
+      tasks.push(async () => {
+        const [baseBlob, headBlob] = await Promise.all([
+          fetchImmutableGitBlob(fetcher, repository, baseEntry.sha, { token, budget: blobBudget }),
+          fetchImmutableGitBlob(fetcher, repository, headEntry.sha, { token, budget: blobBudget }),
+        ]);
 
-      if (!baseBlob.ok || baseBlob.isBinary || baseBlob.isLfsPointer) {
-        coverageLimitations.push(
-          `Base revision of contract "${contract.name}" at ${baseEntry.sha} could not be read (${!baseBlob.ok ? baseBlob.errorMessage : baseBlob.isLfsPointer ? "Git LFS pointer" : "binary file"}).`,
-        );
-        continue;
-      }
-      if (!headBlob.ok || headBlob.isBinary || headBlob.isLfsPointer) {
-        coverageLimitations.push(
-          `Head revision of contract "${contract.name}" at ${headEntry.sha} could not be read (${!headBlob.ok ? headBlob.errorMessage : headBlob.isLfsPointer ? "Git LFS pointer" : "binary file"}).`,
-        );
-        continue;
-      }
+        if (!baseBlob.ok || baseBlob.isBinary || baseBlob.isLfsPointer) {
+          coverageLimitations.push(
+            `Base revision of contract "${contract.name}" at ${baseEntry.sha} could not be read (${!baseBlob.ok ? baseBlob.errorMessage : baseBlob.isLfsPointer ? "Git LFS pointer" : "binary file"}).`,
+          );
+          return;
+        }
+        if (!headBlob.ok || headBlob.isBinary || headBlob.isLfsPointer) {
+          coverageLimitations.push(
+            `Head revision of contract "${contract.name}" at ${headEntry.sha} could not be read (${!headBlob.ok ? headBlob.errorMessage : headBlob.isLfsPointer ? "Git LFS pointer" : "binary file"}).`,
+          );
+          return;
+        }
 
-      const parsedBase = parseJsonSpec(baseBlob.text);
-      const parsedHead = parseJsonSpec(headBlob.text);
-      if (!parsedBase.ok || !parsedHead.ok) {
-        coverageLimitations.push(
-          `Contract "${contract.name}" could not be parsed: ${!parsedBase.ok ? parsedBase.reason : !parsedHead.ok ? parsedHead.reason : ""}`,
-        );
-        continue;
-      }
+        const parsedBase = parseJsonSpec(baseBlob.text);
+        const parsedHead = parseJsonSpec(headBlob.text);
+        if (!parsedBase.ok || !parsedHead.ok) {
+          coverageLimitations.push(
+            `Contract "${contract.name}" could not be parsed: ${!parsedBase.ok ? parsedBase.reason : !parsedHead.ok ? parsedHead.reason : ""}`,
+          );
+          return;
+        }
 
-      contractDeltas.push({
-        contractId: contract.contractId,
-        contractName: contract.name,
-        contractType: contract.contractType,
-        sourcePath: contract.sourcePath,
-        changeKind: "modified",
-        baseSpec: parsedBase.spec,
-        headSpec: parsedHead.spec,
+        contractDeltas.push({
+          contractId: contract.contractId,
+          contractName: contract.name,
+          contractType: contract.contractType,
+          sourcePath: contract.sourcePath ?? undefined,
+          changeKind: "modified",
+          baseSpec: parsedBase.spec,
+          headSpec: parsedHead.spec,
+        });
       });
     }
+  }
+
+  for (let i = 0; i < tasks.length; i += maxConcurrency) {
+    await Promise.all(tasks.slice(i, i + maxConcurrency).map((fn) => fn()));
   }
 
   // Flag unregistered contract-like surfaces so they never silently disappear from coverage accounting
@@ -382,13 +397,44 @@ export async function processMergeGroupEvent(
       )
       .run();
 
+    let checkRunId = existing?.check_run_id ?? null;
+    if (checkRunId) {
+      const repoForCancel = await env.DB.prepare(
+        `SELECT r.full_name, r.installation_id
+         FROM project_repositories r
+         JOIN github_installations g ON g.id=r.installation_id
+         WHERE r.repository_id=? AND g.suspended=0`,
+      )
+        .bind(repoId)
+        .first<{ full_name: string; installation_id: number | null }>();
+      if (repoForCancel?.installation_id) {
+        checkRunId = await upsertGitHubCheckRun(
+          env,
+          repoForCancel.installation_id,
+          repoForCancel.full_name,
+          checkRunId,
+          {
+            head_sha: mg.head_sha,
+            status: "completed",
+            conclusion: "cancelled",
+            external_id: existing?.composition_id ?? eventId,
+            output: {
+              title: "Traceyard Merge Group: Cancelled",
+              summary: `Merge group for ${mg.head_sha} was destroyed before completion.`,
+            },
+          },
+          fetcher,
+        );
+      }
+    }
+
     return {
       eventId,
       status: "CANCELLED",
       outcome: "INSUFFICIENT_EVIDENCE",
       compositionId: existing?.composition_id ?? null,
       assessmentId: existing?.assessment_id ?? null,
-      checkRunId: existing?.check_run_id ?? null,
+      checkRunId,
       treeComplete: false,
     };
   }
@@ -639,6 +685,11 @@ export async function processMergeGroupEvent(
   const allCoverageLimitations = [
     ...treeDiff.coverageLimitations,
     ...contractLimitations,
+    ...(treeDiff.changedPaths.length === 0
+      ? [
+          "Aggregate diff contains zero changed paths; empty merge-group diffs fail closed without an explicit no-op policy.",
+        ]
+      : []),
   ];
 
   // 4. Build authoritative aggregate ChangeSet & create/reuse ChangeRecord assessment
@@ -731,6 +782,7 @@ export async function processMergeGroupEvent(
       baseContracts: contractsWithRaw,
       snapshot,
       combinedVerified: combinedVerification.verified && incompleteReasons.length === 0,
+      combinedOutcome: combinedVerification.outcome,
       incompleteCoverageReasons: incompleteReasons,
       coverageLimitations: allCoverageLimitations,
       createdAt: nowIso(),
@@ -831,7 +883,7 @@ export async function processMergeGroupEvent(
     fetcher,
   );
 
-  await env.DB.prepare(
+  const updateRes = await env.DB.prepare(
     `UPDATE merge_group_events
      SET status=?, outcome=?, composition_id=?, assessment_id=?, check_run_id=?, error_message=?, updated_at=?
      WHERE event_id=? AND status != 'CANCELLED'`,
@@ -847,6 +899,38 @@ export async function processMergeGroupEvent(
       eventId,
     )
     .run();
+
+  if ((updateRes.meta?.changes ?? 0) === 0) {
+    // Lost race against destroyed -> reconcile Check Run back to cancelled
+    if (checkRunId) {
+      await upsertGitHubCheckRun(
+        env,
+        repo.installation_id,
+        repo.full_name,
+        checkRunId,
+        {
+          head_sha: mg.head_sha,
+          status: "completed",
+          conclusion: "cancelled",
+          external_id: assessment.compositionId,
+          output: {
+            title: "Traceyard Merge Group: Cancelled",
+            summary: `Merge group for ${mg.head_sha} was destroyed.`,
+          },
+        },
+        fetcher,
+      );
+    }
+    return {
+      eventId,
+      status: "CANCELLED",
+      outcome: "INSUFFICIENT_EVIDENCE",
+      compositionId: assessment.compositionId,
+      assessmentId,
+      checkRunId,
+      treeComplete: true,
+    };
+  }
 
   return {
     eventId,
@@ -943,18 +1027,30 @@ export async function finalizeMergeGroupAssessment(
   let checkConclusion: "success" | "failure" | "action_required" | undefined;
   let summary = verification.reason;
 
-  if (crRow?.outcome === "VIOLATION") {
+  if (verification.outcome === "VIOLATION") {
     nextOutcome = "VIOLATION";
     nextStatus = "FAILED";
     checkStatus = "completed";
     checkConclusion = "failure";
     summary = `Aggregate assessment ${assessmentId} recorded an engineering violation.`;
+  } else if (verification.verified && verification.outcome === "AUTHORIZED_EXCEPTION") {
+    nextOutcome = "AUTHORIZED_EXCEPTION";
+    nextStatus = "COMPLETED";
+    checkStatus = "completed";
+    checkConclusion = "success";
+    summary = `Aggregate revision ${mgRow.head_sha} authorized by exception via ${assessmentId}.`;
   } else if (verification.verified) {
     nextOutcome = "SATISFIED";
     nextStatus = "COMPLETED";
     checkStatus = "completed";
     checkConclusion = "success";
     summary = `Aggregate revision ${mgRow.head_sha} verified via ${assessmentId}.`;
+  } else if (crRow?.outcome === "VIOLATION") {
+    nextOutcome = "VIOLATION";
+    nextStatus = "FAILED";
+    checkStatus = "completed";
+    checkConclusion = "failure";
+    summary = `Aggregate assessment ${assessmentId} recorded an engineering violation.`;
   }
 
   let checkRunId = mgRow.check_run_id;
@@ -988,13 +1084,37 @@ export async function finalizeMergeGroupAssessment(
     );
   }
 
-  await env.DB.prepare(
+  const updateRes = await env.DB.prepare(
     `UPDATE merge_group_events
      SET status=?, outcome=?, check_run_id=?, updated_at=?
      WHERE event_id=? AND status != 'CANCELLED'`,
   )
     .bind(nextStatus, nextOutcome, checkRunId, nowIso(), mgRow.event_id)
     .run();
+
+  if ((updateRes.meta?.changes ?? 0) === 0) {
+    // Lost race against destroyed -> reconcile Check Run to cancelled and never mark composition SATISFIED
+    if (mgRow.installation_id && checkRunId) {
+      await upsertGitHubCheckRun(
+        env,
+        mgRow.installation_id,
+        mgRow.full_name,
+        checkRunId,
+        {
+          head_sha: mgRow.head_sha,
+          status: "completed",
+          conclusion: "cancelled",
+          external_id: mgRow.composition_id ?? assessmentId,
+          output: {
+            title: "Traceyard Merge Group: Cancelled",
+            summary: `Merge group for ${mgRow.head_sha} was destroyed.`,
+          },
+        },
+        fetcher,
+      );
+    }
+    return { finalized: false, status: "CANCELLED", outcome: "INSUFFICIENT_EVIDENCE", checkRunId };
+  }
 
   if (mgRow.composition_id && nextOutcome !== "INSUFFICIENT_EVIDENCE") {
     await env.DB.prepare(

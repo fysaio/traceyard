@@ -33,6 +33,7 @@ export function assessComposition(input: {
   baseContracts?: Array<EngineeringContractRecord & { rawSpec?: unknown }>;
   snapshot?: SystemSnapshot | null;
   combinedVerified?: boolean;
+  combinedOutcome?: "SATISFIED" | "VIOLATION" | "INSUFFICIENT_EVIDENCE" | "AUTHORIZED_EXCEPTION" | null;
   incompleteCoverageReasons?: string[];
   coverageLimitations?: string[];
   createdAt?: string;

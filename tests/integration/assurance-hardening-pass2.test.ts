@@ -355,11 +355,26 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
 
     const postedChecks: Array<{ head_sha: string; conclusion: string }> = [];
 
+    const gitBlobSha = async (content: string) => {
+      const enc = new TextEncoder();
+      const body = enc.encode(content);
+      const hdr = enc.encode(`blob ${body.byteLength}\0`);
+      const buf = new Uint8Array(hdr.byteLength + body.byteLength);
+      buf.set(hdr, 0);
+      buf.set(body, hdr.byteLength);
+      const dig = await crypto.subtle.digest("SHA-1", buf);
+      return [...new Uint8Array(dig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    };
+
+    const breakingSpec = structuredClone(baseSpec);
+    delete (breakingSpec.paths["/items"].get.responses["200"].content["application/json"].schema
+      .properties as Record<string, unknown>).id;
+
     const baseSha = "0".repeat(40);
     const baseTreeSha = "a".repeat(40);
-    const baseBlobSha = "b".repeat(40);
-    const compatBlobSha = "c".repeat(40);
-    const breakingBlobSha = "d".repeat(40);
+    const baseBlobSha = await gitBlobSha(JSON.stringify(baseSpec));
+    const compatBlobSha = await gitBlobSha(JSON.stringify(baseSpec));
+    const breakingBlobSha = await gitBlobSha(JSON.stringify(breakingSpec));
     const treeByHeadSha: Record<
       string,
       {
@@ -484,7 +499,10 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
     const shaUnverified = "2".repeat(40);
     treeByHeadSha[shaUnverified] = {
       headTreeSha: "e2".repeat(20),
-      entries: [{ path: "openapi.json", mode: "100644", type: "blob", sha: compatBlobSha }],
+      entries: [
+        { path: "openapi.json", mode: "100644", type: "blob", sha: baseBlobSha },
+        { path: "src/app.ts", mode: "100644", type: "blob", sha: "e".repeat(40) },
+      ],
     };
     const resUnverified = await processMergeGroupEvent(
       ghEnv,
@@ -505,9 +523,14 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
     // Case 3: Compatible combined change WITH real verified ChangeRecord -> COMPLETED / success
     const shaCompatible = "3".repeat(40);
     const compatHeadTreeSha = "e3".repeat(20);
+    const compatChangedSpec = structuredClone(baseSpec);
+    (compatChangedSpec.paths["/items"].get.responses["200"].content["application/json"].schema
+      .properties as Record<string, unknown>).note = { type: "string" };
+    const compatChangedBlobSha = await gitBlobSha(JSON.stringify(compatChangedSpec));
+    blobsBySha[compatChangedBlobSha] = compatChangedSpec;
     treeByHeadSha[shaCompatible] = {
       headTreeSha: compatHeadTreeSha,
-      entries: [{ path: "openapi.json", mode: "100644", type: "blob", sha: compatBlobSha }],
+      entries: [{ path: "openapi.json", mode: "100644", type: "blob", sha: compatChangedBlobSha }],
     };
     const { fetchAggregateTreeDiff } = await import(
       "../../worker/services/git-tree-diff-service"
@@ -581,9 +604,6 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
 
     // Case 4: Incompatible contract in aggregate tree -> VIOLATION / FAILED / failure
     const shaConflict = "4".repeat(40);
-    const breakingSpec = structuredClone(baseSpec);
-    delete (breakingSpec.paths["/items"].get.responses["200"].content["application/json"].schema
-      .properties as Record<string, unknown>).id;
     blobsBySha[breakingBlobSha] = breakingSpec;
     treeByHeadSha[shaConflict] = {
       headTreeSha: "e4".repeat(20),

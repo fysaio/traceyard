@@ -496,6 +496,18 @@ export async function submitEvidenceToAssessment(
       `Assessment ${assessmentId} was superseded by ${loaded.supersededByAssessmentId}.`,
     );
   }
+  const cancelledMg = await db
+    .prepare(
+      "SELECT event_id FROM merge_group_events WHERE assessment_id=? AND status='CANCELLED' LIMIT 1",
+    )
+    .bind(assessmentId)
+    .first<{ event_id: string }>();
+  if (cancelledMg) {
+    throw conflict(
+      "MERGE_GROUP_CANCELLED",
+      `Merge-group event ${cancelledMg.event_id} was cancelled; late evidence cannot be accepted.`,
+    );
+  }
 
   const staleCheck = await checkAndInvalidateStaleAssessment(
     db,
@@ -690,6 +702,7 @@ export async function grantAuthorizedException(
     scope: string;
     expiresAt: string;
   },
+  options: { env?: Env; fetcher?: typeof fetch } = {},
 ): Promise<ChangeRecord> {
   if (actorKind === "agent") {
     throw forbidden(
@@ -795,6 +808,16 @@ export async function grantAuthorizedException(
       ),
   ]);
 
+  if (options.env) {
+    const { finalizeMergeGroupAssessment } = await import("./merge-group-service");
+    await finalizeMergeGroupAssessment(
+      options.env,
+      workspaceId,
+      assessmentId,
+      options.fetcher,
+    ).catch(() => undefined);
+  }
+
   return nextRecord;
 }
 
@@ -828,6 +851,7 @@ export async function verifyCombinedChangeRecord(
   } = {},
 ): Promise<{
   verified: boolean;
+  outcome: "SATISFIED" | "VIOLATION" | "INSUFFICIENT_EVIDENCE" | "AUTHORIZED_EXCEPTION";
   assessmentId: string | null;
   snapshotId: string | null;
   projectId: string | null;
@@ -872,6 +896,7 @@ export async function verifyCombinedChangeRecord(
   if (!row) {
     return {
       verified: false,
+      outcome: "INSUFFICIENT_EVIDENCE",
       assessmentId: null,
       snapshotId: null,
       projectId: null,
@@ -881,6 +906,7 @@ export async function verifyCombinedChangeRecord(
   if (row.superseded_by_assessment_id) {
     return {
       verified: false,
+      outcome: "INSUFFICIENT_EVIDENCE",
       assessmentId: row.assessment_id,
       snapshotId: null,
       projectId: row.project_id,
@@ -894,6 +920,7 @@ export async function verifyCombinedChangeRecord(
   } catch {
     return {
       verified: false,
+      outcome: "INSUFFICIENT_EVIDENCE",
       assessmentId: row.assessment_id,
       snapshotId: null,
       projectId: row.project_id,
@@ -905,6 +932,7 @@ export async function verifyCombinedChangeRecord(
   if (!parsed.success) {
     return {
       verified: false,
+      outcome: "INSUFFICIENT_EVIDENCE",
       assessmentId: row.assessment_id,
       snapshotId: null,
       projectId: row.project_id,
@@ -920,6 +948,7 @@ export async function verifyCombinedChangeRecord(
   ) {
     return {
       verified: false,
+      outcome: "INSUFFICIENT_EVIDENCE",
       assessmentId: record.assessmentId,
       snapshotId: record.snapshotId,
       projectId: row.project_id,
@@ -929,6 +958,7 @@ export async function verifyCombinedChangeRecord(
   if (record.obligations.length === 0) {
     return {
       verified: false,
+      outcome: "INSUFFICIENT_EVIDENCE",
       assessmentId: record.assessmentId,
       snapshotId: record.snapshotId,
       projectId: row.project_id,
@@ -963,6 +993,7 @@ export async function verifyCombinedChangeRecord(
   if (mgRow?.status === "CANCELLED") {
     return {
       verified: false,
+      outcome: "INSUFFICIENT_EVIDENCE",
       assessmentId: record.assessmentId,
       snapshotId: record.snapshotId,
       projectId: row.project_id,
@@ -977,6 +1008,7 @@ export async function verifyCombinedChangeRecord(
     if (!mgRow || mgRow.tree_complete !== 1 || !mgRow.aggregate_diff_json) {
       return {
         verified: false,
+        outcome: "INSUFFICIENT_EVIDENCE",
         assessmentId: record.assessmentId,
         snapshotId: record.snapshotId,
         projectId: row.project_id,
@@ -996,6 +1028,7 @@ export async function verifyCombinedChangeRecord(
       ) {
         return {
           verified: false,
+          outcome: "INSUFFICIENT_EVIDENCE",
           assessmentId: record.assessmentId,
           snapshotId: record.snapshotId,
           projectId: row.project_id,
@@ -1006,6 +1039,7 @@ export async function verifyCombinedChangeRecord(
     } catch {
       return {
         verified: false,
+        outcome: "INSUFFICIENT_EVIDENCE",
         assessmentId: record.assessmentId,
         snapshotId: record.snapshotId,
         projectId: row.project_id,
@@ -1030,6 +1064,7 @@ export async function verifyCombinedChangeRecord(
   ) {
     return {
       verified: false,
+      outcome: "INSUFFICIENT_EVIDENCE",
       assessmentId: record.assessmentId,
       snapshotId: record.snapshotId,
       projectId: row.project_id,
@@ -1040,6 +1075,7 @@ export async function verifyCombinedChangeRecord(
   if (!sameSortedStringSet(record.changeSet.changedPaths, authoritativeManifest.changedPaths)) {
     return {
       verified: false,
+      outcome: "INSUFFICIENT_EVIDENCE",
       assessmentId: record.assessmentId,
       snapshotId: record.snapshotId,
       projectId: row.project_id,
@@ -1058,6 +1094,7 @@ export async function verifyCombinedChangeRecord(
     if (!verRow || verRow.content_fingerprint !== cv.contentFingerprint) {
       return {
         verified: false,
+        outcome: "INSUFFICIENT_EVIDENCE",
         assessmentId: record.assessmentId,
         snapshotId: record.snapshotId,
         projectId: row.project_id,
@@ -1077,6 +1114,7 @@ export async function verifyCombinedChangeRecord(
   if (staleCheck.becameStale || staleCheck.record.obligations.some((o) => o.status === "STALE")) {
     return {
       verified: false,
+      outcome: "INSUFFICIENT_EVIDENCE",
       assessmentId: record.assessmentId,
       snapshotId: record.snapshotId,
       projectId: row.project_id,
@@ -1085,13 +1123,20 @@ export async function verifyCombinedChangeRecord(
   }
 
   // Independently re-evaluate every obligation against attached EvidenceEnvelopes
+  // while preserving obligations waived by active authorized exceptions.
   const now = nowIso();
   const reEvaluated: ProofObligation[] = staleCheck.record.obligations.map((obl) => {
     const matchingEvidence = staleCheck.record.evidence.find(
       (ev) => ev.binding?.obligationId === obl.obligationId,
     );
     if (!matchingEvidence) {
-      return { ...obl, status: "INSUFFICIENT_EVIDENCE" as const };
+      return {
+        ...obl,
+        status:
+          obl.status === "WAIVED_BY_AUTHORIZED_EXCEPTION"
+            ? obl.status
+            : ("INSUFFICIENT_EVIDENCE" as const),
+      };
     }
     const evalRes = evaluateEvidenceForObligation({
       obligation: obl,
@@ -1099,7 +1144,13 @@ export async function verifyCombinedChangeRecord(
       policy: staleCheck.record.policy,
       now,
     });
-    return { ...obl, status: evalRes.status };
+    return {
+      ...obl,
+      status:
+        obl.status === "WAIVED_BY_AUTHORIZED_EXCEPTION" && evalRes.status !== "SATISFIED"
+          ? obl.status
+          : evalRes.status,
+    };
   });
 
   const reDerivedOutcome = deriveAssuranceOutcome(
@@ -1108,9 +1159,10 @@ export async function verifyCombinedChangeRecord(
     staleCheck.record.policy,
     now,
   );
-  if (reDerivedOutcome !== "SATISFIED") {
+  if (reDerivedOutcome !== "SATISFIED" && reDerivedOutcome !== "AUTHORIZED_EXCEPTION") {
     return {
       verified: false,
+      outcome: reDerivedOutcome,
       assessmentId: record.assessmentId,
       snapshotId: record.snapshotId,
       projectId: row.project_id,
@@ -1120,10 +1172,14 @@ export async function verifyCombinedChangeRecord(
 
   return {
     verified: true,
+    outcome: reDerivedOutcome,
     assessmentId: record.assessmentId,
     snapshotId: record.snapshotId,
     projectId: row.project_id,
-    reason: "Combined-revision ChangeRecord verified.",
+    reason:
+      reDerivedOutcome === "AUTHORIZED_EXCEPTION"
+        ? "Combined-revision ChangeRecord verified via authorized exception."
+        : "Combined-revision ChangeRecord verified.",
   };
 }
 

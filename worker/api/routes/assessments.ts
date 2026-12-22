@@ -103,6 +103,7 @@ export function assessmentRoutes() {
       actorIdentity,
       "maintainer",
       body,
+      { env: c.env },
     );
     return c.json({ data: record, meta: { requestId: getRequestContext(c).requestId } }, 201);
   });

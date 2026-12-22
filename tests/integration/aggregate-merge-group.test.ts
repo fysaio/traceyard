@@ -13,6 +13,7 @@ import {
 } from "../../worker/services/contract-registry-service";
 import {
   createChangeAssessment,
+  grantAuthorizedException,
   submitEvidenceToAssessment,
   verifyCombinedChangeRecord,
 } from "../../worker/services/change-record-service";
@@ -51,6 +52,16 @@ const baseSpec = {
     },
   },
 };
+
+async function gitBlobSha(content: string | Uint8Array): Promise<string> {
+  const body = typeof content === "string" ? new TextEncoder().encode(content) : content;
+  const hdr = new TextEncoder().encode(`blob ${body.byteLength}\0`);
+  const buf = new Uint8Array(hdr.byteLength + body.byteLength);
+  buf.set(hdr, 0);
+  buf.set(body, hdr.byteLength);
+  const dig = await crypto.subtle.digest("SHA-1", buf);
+  return [...new Uint8Array(dig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 async function createTestUser(id: number) {
   const user = await getOrCreateGitHubIdentity(env.DB, {
@@ -265,10 +276,13 @@ describe("Aggregate-first composition assurance", () => {
       }
     });
 
-    it("detects missing blobs, SHA mismatches, binary files, and Git LFS pointers safely", async () => {
+    it("detects missing blobs, SHA mismatches, content SHA-1 mismatches, binary files, Git LFS pointers, missing commit/tree SHAs, and changed-path budget exhaustion", async () => {
       const lfsContent = "version https://git-lfs.github.com/spec/v1\noid sha256:" + "a".repeat(64) + "\nsize 12345\n";
       const binaryBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]);
       const binaryB64 = btoa(String.fromCharCode(...binaryBytes));
+      const lfsSha = await gitBlobSha(lfsContent);
+      const binSha = await gitBlobSha(binaryBytes);
+      const wrongContentSha = "5".repeat(40);
 
       const mockFetch: typeof fetch = async (input) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -281,15 +295,21 @@ describe("Aggregate-first composition assurance", () => {
             { status: 200 },
           );
         }
-        if (url.endsWith(`/git/blobs/${"3".repeat(40)}`)) {
+        if (url.endsWith(`/git/blobs/${lfsSha}`)) {
           return new Response(
-            JSON.stringify({ sha: "3".repeat(40), encoding: "base64", content: btoa(lfsContent) }),
+            JSON.stringify({ sha: lfsSha, encoding: "base64", content: btoa(lfsContent) }),
             { status: 200 },
           );
         }
-        if (url.endsWith(`/git/blobs/${"4".repeat(40)}`)) {
+        if (url.endsWith(`/git/blobs/${binSha}`)) {
           return new Response(
-            JSON.stringify({ sha: "4".repeat(40), encoding: "base64", content: binaryB64 }),
+            JSON.stringify({ sha: binSha, encoding: "base64", content: binaryB64 }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith(`/git/blobs/${wrongContentSha}`)) {
+          return new Response(
+            JSON.stringify({ sha: wrongContentSha, encoding: "base64", content: btoa("{\"tampered\":true}") }),
             { status: 200 },
           );
         }
@@ -303,13 +323,61 @@ describe("Aggregate-first composition assurance", () => {
       expect(mismatch.ok).toBe(false);
       if (!mismatch.ok) expect(mismatch.errorCode).toBe("BLOB_SHA_MISMATCH");
 
-      const lfs = await fetchImmutableGitBlob(mockFetch, "org/repo", "3".repeat(40));
+      const contentMismatch = await fetchImmutableGitBlob(mockFetch, "org/repo", wrongContentSha);
+      expect(contentMismatch.ok).toBe(false);
+      if (!contentMismatch.ok) expect(contentMismatch.errorCode).toBe("BLOB_CONTENT_SHA_MISMATCH");
+
+      const lfs = await fetchImmutableGitBlob(mockFetch, "org/repo", lfsSha);
       expect(lfs.ok).toBe(true);
       if (lfs.ok) expect(lfs.isLfsPointer).toBe(true);
 
-      const bin = await fetchImmutableGitBlob(mockFetch, "org/repo", "4".repeat(40));
+      const bin = await fetchImmutableGitBlob(mockFetch, "org/repo", binSha);
       expect(bin.ok).toBe(true);
       if (bin.ok) expect(bin.isBinary).toBe(true);
+
+      // Missing commit.sha must fail closed
+      const baseSha = "0".repeat(40);
+      const headSha = "1".repeat(40);
+      const missingCommitShaRes = await fetchAggregateTreeDiff(
+        async () => new Response(JSON.stringify({ tree: { sha: "a".repeat(40) } }), { status: 200 }),
+        "org/repo",
+        baseSha,
+        headSha,
+      );
+      expect(missingCommitShaRes.complete).toBe(false);
+      if (!missingCommitShaRes.complete) {
+        expect(missingCommitShaRes.errorCode).toBe("INCONSISTENT_COMMIT_OBJECT");
+      }
+
+      // Changed-path budget exhaustion returns structured failure
+      const oversizeRes = await fetchAggregateTreeDiff(
+        async (input) => {
+          const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          if (u.endsWith(`/git/commits/${baseSha}`)) return new Response(JSON.stringify({ sha: baseSha, tree: { sha: "a".repeat(40) } }), { status: 200 });
+          if (u.endsWith(`/git/commits/${headSha}`)) return new Response(JSON.stringify({ sha: headSha, tree: { sha: "b".repeat(40) } }), { status: 200 });
+          if (u.endsWith(`/git/trees/${"a".repeat(40)}?recursive=1`)) return new Response(JSON.stringify({ sha: "a".repeat(40), truncated: false, tree: [] }), { status: 200 });
+          return new Response(
+            JSON.stringify({
+              sha: "b".repeat(40),
+              truncated: false,
+              tree: [
+                { path: "a.ts", mode: "100644", type: "blob", sha: "1".repeat(40) },
+                { path: "b.ts", mode: "100644", type: "blob", sha: "2".repeat(40) },
+                { path: "c.ts", mode: "100644", type: "blob", sha: "3".repeat(40) },
+              ],
+            }),
+            { status: 200 },
+          );
+        },
+        "org/repo",
+        baseSha,
+        headSha,
+        { maxChangedPaths: 2 },
+      );
+      expect(oversizeRes.complete).toBe(false);
+      if (!oversizeRes.complete) {
+        expect(oversizeRes.errorCode).toBe("BUDGET_EXCEEDED_CHANGED_PATHS");
+      }
     });
   });
 
@@ -390,13 +458,14 @@ describe("Aggregate-first composition assurance", () => {
         user.projectId,
       );
 
-      const baseSha = "0".repeat(40);
-      const baseTreeSha = "a".repeat(40);
-      const baseApiBlob = "b".repeat(40);
-      const compatApiBlob = "c".repeat(40);
       const compatSpec = structuredClone(baseSpec);
       (compatSpec.paths["/orders"].get.responses["200"].content["application/json"].schema
         .properties as Record<string, unknown>).total = { type: "number" };
+
+      const baseSha = "0".repeat(40);
+      const baseTreeSha = "a".repeat(40);
+      const baseApiBlob = await gitBlobSha(JSON.stringify(baseSpec));
+      const compatApiBlob = await gitBlobSha(JSON.stringify(compatSpec));
 
       const headSha = "1".repeat(40);
       const headTreeSha = "d".repeat(40);
@@ -1091,6 +1160,419 @@ describe("Aggregate-first composition assurance", () => {
         incompleteCoverageReasons: ["Project system snapshot is truncated."],
       });
       expect(truncComp.outcome).toBe("INSUFFICIENT_EVIDENCE");
+    });
+
+    it("fails closed on invalid_specification, unsupported_feature, and empty aggregate diff even with otherwise verified assessment", async () => {
+      const { assessComposition } = await import("../../packages/core/src/composition-engine.mjs");
+      const ctrId = "ctr_" + "a".repeat(24);
+
+      const invalidSpec = { openapi: "3.0.3" }; // missing paths -> invalid_specification
+      const unsupportedSpec = structuredClone(baseSpec);
+      (unsupportedSpec.paths["/orders"].get.responses["200"].content["application/json"]
+        .schema as Record<string, unknown>).oneOf = [{ type: "string" }, { type: "number" }];
+
+      const baseContract = {
+        contractId: ctrId,
+        workspaceId: "ws_1",
+        name: "Orders API",
+        contractType: "openapi" as const,
+        format: "json" as const,
+        repositoryId: "repo_1",
+        sourcePath: "openapi.json",
+        ownerIdentity: "maintainer",
+        approvalStatus: "approved" as const,
+        policy: {
+          direction: "provider" as const,
+          allowAdditiveOptionalResponseProperty: true,
+          allowAdditiveRequiredResponseProperty: true,
+          allowAdditiveOptionalRequestProperty: true,
+          allowRemovedOptionalRequestProperty: false,
+          allowRemovedEndpoint: false,
+          strictResponseEnumAdditions: false,
+          failOnUnsupportedFeatures: true,
+        },
+        latestVersionId: "ctrv_" + "a".repeat(24),
+        createdAt: "2026-12-22T00:00:00Z",
+        updatedAt: "2026-12-22T00:00:00Z",
+        rawSpec: baseSpec,
+      };
+
+      const invalidComp = assessComposition({
+        workspaceId: "ws_1",
+        repositoryId: "repo_1",
+        mergeGroupCommit: "1".repeat(40),
+        aggregateChangeSet: {
+          changeId: "chg_invalid",
+          repositoryId: "repo_1",
+          headCommit: "1".repeat(40),
+          changedPaths: ["openapi.json"],
+          isProvisionalLocal: false,
+          source: "merge_group",
+        },
+        contractDeltas: [
+          {
+            contractId: ctrId,
+            contractName: "Orders API",
+            changeKind: "modified",
+            baseSpec,
+            headSpec: invalidSpec,
+          },
+        ],
+        baseContracts: [baseContract],
+        combinedVerified: true,
+      });
+      expect(invalidComp.outcome).toBe("INSUFFICIENT_EVIDENCE");
+      expect(invalidComp.coverageLimitations.some((l: string) => l.includes("invalid_specification"))).toBe(true);
+
+      const unsupportedComp = assessComposition({
+        workspaceId: "ws_1",
+        repositoryId: "repo_1",
+        mergeGroupCommit: "2".repeat(40),
+        aggregateChangeSet: {
+          changeId: "chg_unsup",
+          repositoryId: "repo_1",
+          headCommit: "2".repeat(40),
+          changedPaths: ["openapi.json"],
+          isProvisionalLocal: false,
+          source: "merge_group",
+        },
+        contractDeltas: [
+          {
+            contractId: ctrId,
+            contractName: "Orders API",
+            changeKind: "modified",
+            baseSpec,
+            headSpec: unsupportedSpec,
+          },
+        ],
+        baseContracts: [baseContract],
+        combinedVerified: true,
+      });
+      expect(unsupportedComp.outcome).toBe("INSUFFICIENT_EVIDENCE");
+      expect(unsupportedComp.coverageLimitations.some((l: string) => l.includes("unsupported_feature"))).toBe(true);
+
+      // Empty aggregate diff via webhook -> BLOCKED / INSUFFICIENT_EVIDENCE with Check Run
+      const user = await createTestUser(9805);
+      const ghEnv = await makeGitHubEnv();
+      const now = new Date().toISOString();
+      await env.DB.batch([
+        env.DB.prepare(
+          "INSERT INTO github_installations(id, account_id, account_login, suspended, updated_at) VALUES(?,?,?,0,?)",
+        ).bind(98050, "acc-9805", "agg-user-9805", now),
+        env.DB.prepare(
+          "INSERT INTO project_repositories(project_id, installation_id, repository_id, full_name, default_branch, updated_at) VALUES(?,?,?,?,?,?)",
+        ).bind(user.projectId, 98050, 980501, "agg-user-9805/empty", "main", now),
+      ]);
+      const files = [{ path: "package.json", content: JSON.stringify({ name: "empty" }) }];
+      const snap = buildSystemSnapshot({
+        workspaceId: user.userId,
+        repository: { repositoryId: user.projectId, commitSha: "0".repeat(40) },
+        index: analyzeRepositoryFiles(files),
+        files,
+      });
+      await saveSystemSnapshot(env.DB, user.userId, snap, user.projectId);
+
+      const emptyChecks: Array<{ status: string; conclusion?: string }> = [];
+      const emptyFetch: typeof fetch = async (input, init) => {
+        const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (u.includes("/app/installations/") && u.includes("/access_tokens")) {
+          return new Response(JSON.stringify({ token: "ghs_test", expires_at: "2099-01-01T00:00:00Z" }), { status: 201 });
+        }
+        if (u.includes("/check-runs")) {
+          const body = JSON.parse(String(init?.body)) as { status: string; conclusion?: string };
+          emptyChecks.push({ status: body.status, conclusion: body.conclusion });
+          return new Response(JSON.stringify({ id: 701 }), { status: 201 });
+        }
+        if (u.includes("/commits/") && u.includes("/pulls")) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        if (u.endsWith(`/git/commits/${"0".repeat(40)}`) || u.endsWith(`/git/commits/${"1".repeat(40)}`)) {
+          const sha = u.slice(-40);
+          return new Response(JSON.stringify({ sha, tree: { sha: "a".repeat(40) } }), { status: 200 });
+        }
+        if (u.includes(`/git/trees/${"a".repeat(40)}`)) {
+          return new Response(
+            JSON.stringify({
+              sha: "a".repeat(40),
+              truncated: false,
+              tree: [{ path: "package.json", mode: "100644", type: "blob", sha: "b".repeat(40) }],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("Not found", { status: 404 });
+      };
+
+      const emptyRes = await processMergeGroupEvent(
+        ghEnv,
+        {
+          action: "checks_requested",
+          repository: { id: 980501 },
+          merge_group: { head_sha: "1".repeat(40), base_sha: "0".repeat(40) },
+        },
+        emptyFetch,
+      );
+      expect(emptyRes.treeComplete).toBe(true);
+      expect(emptyRes.status).toBe("BLOCKED");
+      expect(emptyRes.outcome).toBe("INSUFFICIENT_EVIDENCE");
+      expect(emptyChecks.at(-1)).toEqual({ status: "completed", conclusion: "action_required" });
+    });
+
+    it("supports authorized exception completion and expiry, plus concurrent destroyed/finalization cancellation", async () => {
+      const user = await createTestUser(9806);
+      const ghEnv = await makeGitHubEnv();
+      const repoNumericId = 980601;
+      const now = new Date().toISOString();
+
+      await env.DB.batch([
+        env.DB.prepare(
+          "INSERT INTO github_installations(id, account_id, account_login, suspended, updated_at) VALUES(?,?,?,0,?)",
+        ).bind(98060, "acc-9806", "agg-user-9806", now),
+        env.DB.prepare(
+          "INSERT INTO project_repositories(project_id, installation_id, repository_id, full_name, default_branch, updated_at) VALUES(?,?,?,?,?,?)",
+        ).bind(user.projectId, 98060, repoNumericId, "agg-user-9806/exc", "main", now),
+      ]);
+
+      const files = [
+        { path: "package.json", content: JSON.stringify({ name: "exc" }) },
+        { path: "openapi.json", content: JSON.stringify(baseSpec) },
+      ];
+      const snap = buildSystemSnapshot({
+        workspaceId: user.userId,
+        repository: { repositoryId: user.projectId, commitSha: "0".repeat(40) },
+        index: analyzeRepositoryFiles(files),
+        files,
+      });
+      await saveSystemSnapshot(env.DB, user.userId, snap, user.projectId);
+
+      const ctr = await registerContract(
+        env.DB,
+        user.userId,
+        "maintainer",
+        "maintainer",
+        {
+          name: "Exc API",
+          contractType: "openapi",
+          format: "json",
+          repositoryId: user.projectId,
+          sourcePath: "openapi.json",
+          approvalStatus: "declared",
+          spec: baseSpec,
+        },
+        user.projectId,
+      );
+      await transitionContractApproval(
+        env.DB,
+        user.userId,
+        ctr.contract.contractId,
+        "maintainer",
+        "maintainer",
+        { versionId: ctr.version.versionId, toStatus: "approved", reason: "Approved" },
+        user.projectId,
+      );
+
+      const compatSpec = structuredClone(baseSpec);
+      (compatSpec.paths["/orders"].get.responses["200"].content["application/json"].schema
+        .properties as Record<string, unknown>).extra = { type: "string" };
+      const baseBlob = await gitBlobSha(JSON.stringify(baseSpec));
+      const headBlob = await gitBlobSha(JSON.stringify(compatSpec));
+      const baseSha = "0".repeat(40);
+      const baseTree = "a".repeat(40);
+      const headTree = "b".repeat(40);
+
+      const checkLog: Array<{ method: string; status: string; conclusion?: string }> = [];
+      let injectDestroyDuringCheckPatch = false;
+      let failNextCheckPatch = false;
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (u.includes("/app/installations/") && u.includes("/access_tokens")) {
+          return new Response(JSON.stringify({ token: "ghs_test", expires_at: "2099-01-01T00:00:00Z" }), { status: 201 });
+        }
+        if (u.includes("/check-runs")) {
+          if (failNextCheckPatch && init?.method === "PATCH") {
+            failNextCheckPatch = false;
+            return new Response("GitHub 502", { status: 502 });
+          }
+          if (injectDestroyDuringCheckPatch && init?.method === "PATCH") {
+            injectDestroyDuringCheckPatch = false;
+            await processMergeGroupEvent(
+              ghEnv,
+              { action: "destroyed", repository: { id: repoNumericId }, merge_group: { head_sha: "3".repeat(40) } },
+              mockFetch,
+            );
+          }
+          const body = JSON.parse(String(init?.body)) as { status: string; conclusion?: string };
+          checkLog.push({ method: init?.method ?? "POST", status: body.status, conclusion: body.conclusion });
+          return new Response(JSON.stringify({ id: 801 }), { status: 200 });
+        }
+        if (u.includes("/commits/") && u.includes("/pulls")) return new Response(JSON.stringify([]), { status: 200 });
+        if (u.endsWith(`/git/commits/${baseSha}`)) return new Response(JSON.stringify({ sha: baseSha, tree: { sha: baseTree } }), { status: 200 });
+        if (u.includes("/git/commits/")) return new Response(JSON.stringify({ sha: u.slice(-40), tree: { sha: headTree } }), { status: 200 });
+        if (u.includes(`/git/trees/${baseTree}`)) {
+          return new Response(JSON.stringify({ sha: baseTree, truncated: false, tree: [{ path: "openapi.json", mode: "100644", type: "blob", sha: baseBlob }] }), { status: 200 });
+        }
+        if (u.includes(`/git/trees/${headTree}`)) {
+          return new Response(JSON.stringify({ sha: headTree, truncated: false, tree: [{ path: "openapi.json", mode: "100644", type: "blob", sha: headBlob }] }), { status: 200 });
+        }
+        if (u.endsWith(`/git/blobs/${baseBlob}`)) {
+          return new Response(JSON.stringify({ sha: baseBlob, encoding: "base64", content: btoa(JSON.stringify(baseSpec)) }), { status: 200 });
+        }
+        if (u.endsWith(`/git/blobs/${headBlob}`)) {
+          return new Response(JSON.stringify({ sha: headBlob, encoding: "base64", content: btoa(JSON.stringify(compatSpec)) }), { status: 200 });
+        }
+        return new Response("Not found", { status: 404 });
+      };
+
+      // A. Merge group completes via authorized exception (and agent cannot grant)
+      const headShaExc = "1".repeat(40);
+      const mgExc = await processMergeGroupEvent(
+        ghEnv,
+        { action: "checks_requested", repository: { id: repoNumericId }, merge_group: { head_sha: headShaExc, base_sha: baseSha } },
+        mockFetch,
+      );
+      expect(mgExc.status).toBe("ASSESSING");
+
+      const { getChangeRecord } = await import("../../worker/services/change-record-service");
+      const rec = await getChangeRecord(env.DB, user.userId, mgExc.assessmentId!, user.projectId);
+      const oblIds = rec.obligations.map((o) => o.obligationId);
+
+      await expect(
+        grantAuthorizedException(env.DB, user.userId, mgExc.assessmentId!, "agent:1", "agent", {
+          obligationIds: oblIds,
+          reason: "Agent self-waive",
+          scope: "all",
+          expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        }),
+      ).rejects.toThrow(/cannot authorize/i);
+
+      await grantAuthorizedException(
+        env.DB,
+        user.userId,
+        mgExc.assessmentId!,
+        "maintainer",
+        "maintainer",
+        {
+          obligationIds: oblIds,
+          reason: "Maintainer approved temporary waiver",
+          scope: "merge_group",
+          expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        },
+        { env: ghEnv, fetcher: mockFetch },
+      );
+
+      const excRow = await env.DB.prepare("SELECT status, outcome FROM merge_group_events WHERE event_id=?")
+        .bind(mgExc.eventId)
+        .first<{ status: string; outcome: string }>();
+      expect(excRow?.status).toBe("COMPLETED");
+      expect(excRow?.outcome).toBe("AUTHORIZED_EXCEPTION");
+      expect(checkLog.at(-1)).toEqual({ method: "PATCH", status: "completed", conclusion: "success" });
+
+      // B. Expired exception fails closed before finalization
+      const headShaExp = "2".repeat(40);
+      const mgExp = await processMergeGroupEvent(
+        ghEnv,
+        { action: "checks_requested", repository: { id: repoNumericId }, merge_group: { head_sha: headShaExp, base_sha: baseSha } },
+        mockFetch,
+      );
+      const recExp = await getChangeRecord(env.DB, user.userId, mgExp.assessmentId!, user.projectId);
+      await grantAuthorizedException(
+        env.DB,
+        user.userId,
+        mgExp.assessmentId!,
+        "maintainer",
+        "maintainer",
+        {
+          obligationIds: recExp.obligations.map((o) => o.obligationId),
+          reason: "Short waiver",
+          scope: "merge_group",
+          expiresAt: new Date(Date.now() + 10_000).toISOString(),
+        },
+      );
+      // Force expiry in persisted record_json to simulate time passing before finalization
+      const expiredRec = {
+        ...recExp,
+        obligations: recExp.obligations.map((o) => ({
+          ...o,
+          status: "WAIVED_BY_AUTHORIZED_EXCEPTION",
+        })),
+        exceptions: [
+          {
+            exceptionId: "exc_" + "1".repeat(24),
+            workspaceId: user.userId,
+            assessmentId: mgExp.assessmentId!,
+            obligationIds: recExp.obligations.map((o) => o.obligationId),
+            authorizedBy: "maintainer",
+            reason: "Short waiver",
+            scope: "merge_group",
+            policyFingerprint: recExp.policyFingerprint,
+            createdAt: "2026-01-01T00:00:00Z",
+            expiresAt: "2026-01-01T00:01:00Z",
+          },
+        ],
+      };
+      await env.DB.prepare("UPDATE change_records SET record_json=? WHERE workspace_id=? AND assessment_id=?")
+        .bind(JSON.stringify(expiredRec), user.userId, mgExp.assessmentId!)
+        .run();
+      const expFin = await finalizeMergeGroupAssessment(ghEnv, user.userId, mgExp.assessmentId!, mockFetch);
+      expect(expFin.finalized).toBe(false);
+      expect(expFin.outcome).toBe("INSUFFICIENT_EVIDENCE");
+
+      // C. Concurrent destroyed during finalization + late evidence + failed Check Run update
+      const headShaRace = "3".repeat(40);
+      const mgRace = await processMergeGroupEvent(
+        ghEnv,
+        { action: "checks_requested", repository: { id: repoNumericId }, merge_group: { head_sha: headShaRace, base_sha: baseSha } },
+        mockFetch,
+      );
+      const recRace = await getChangeRecord(env.DB, user.userId, mgRace.assessmentId!, user.projectId);
+      const raceObl = recRace.obligations[0]!;
+      const { envelope: raceEnv } = OPENAPI_COMPATIBILITY_ADAPTER.execute({
+        obligation: raceObl,
+        baseSpec,
+        candidateSpec: compatSpec,
+        repositoryId: user.projectId,
+        runId: "run_race",
+        requestId: "req_race",
+        source: "HOSTED_ATTESTED",
+      });
+      await submitEvidenceToAssessment(
+        env.DB,
+        user.userId,
+        mgRace.assessmentId!,
+        "supervisor",
+        raceEnv,
+        raceObl.obligationId,
+        { trustedSupervisor: true, projectId: user.projectId },
+      );
+
+      injectDestroyDuringCheckPatch = true;
+      const raceFin = await finalizeMergeGroupAssessment(ghEnv, user.userId, mgRace.assessmentId!, mockFetch);
+      expect(raceFin.finalized).toBe(false);
+      expect(raceFin.status).toBe("CANCELLED");
+      expect(checkLog.at(-1)).toEqual({ method: "PATCH", status: "completed", conclusion: "cancelled" });
+
+      // Late evidence submission after CANCELLED is rejected
+      await expect(
+        submitEvidenceToAssessment(
+          env.DB,
+          user.userId,
+          mgRace.assessmentId!,
+          "supervisor",
+          raceEnv,
+          raceObl.obligationId,
+          { trustedSupervisor: true, projectId: user.projectId },
+        ),
+      ).rejects.toThrow(/cancelled/i);
+
+      // Repeated destroyed with Check Run update failure still preserves CANCELLED
+      failNextCheckPatch = true;
+      const dupDestroy = await processMergeGroupEvent(
+        ghEnv,
+        { action: "destroyed", repository: { id: repoNumericId }, merge_group: { head_sha: headShaRace } },
+        mockFetch,
+      );
+      expect(dupDestroy.status).toBe("CANCELLED");
     });
   });
 });
