@@ -99,6 +99,21 @@ export const evidenceEnvelopeSchema = z
       })
       .strict(),
     requiredCheckPolicy: requiredCheckPolicyBindingSchema.optional(),
+    binding: z
+      .object({
+        obligationId: z.string().regex(/^obl_[a-f0-9]{24}$/),
+        snapshotId: z.string().regex(/^snap_[a-f0-9]{24}$/),
+        contractVersionId: z
+          .string()
+          .regex(/^ctrv_[a-f0-9]{24}$/)
+          .nullable()
+          .optional(),
+        contractContentFingerprint: fingerprint.nullable().optional(),
+        adapter: z.string().min(1).max(128),
+        adapterVersion: z.string().min(1).max(64),
+      })
+      .strict()
+      .optional(),
     checks: z.array(evidenceCheckSchema).max(1000),
     limitations: z.array(z.string().min(1).max(500)).max(100),
     /** The next step for a person or agent. Optional so older envelopes still parse. */

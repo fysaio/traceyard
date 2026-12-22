@@ -9,6 +9,7 @@ declare global {
        */
       TEST_MIGRATIONS: D1Migration[];
       TEST_MODE: string;
+      GITHUB_APP_WEBHOOK_SECRET?: string;
     }
   }
 }

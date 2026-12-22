@@ -20,6 +20,13 @@ import {
 import { beginInvestigation } from "../services/investigation-execution";
 import { createVerification, getVerification } from "../services/verification-service";
 import { getRecording } from "../services/recording-service";
+import { getSystemSnapshot, queryPersistedSystemGraph } from "../services/system-graph-service";
+import { getContract, listContracts, registerContract } from "../services/contract-registry-service";
+import { createChangeAssessment, getChangeRecord, submitEvidenceToAssessment } from "../services/change-record-service";
+import { OPENAPI_COMPATIBILITY_ADAPTER } from "../../packages/core/src/validation-adapters.mjs";
+import { graphQuerySchema } from "../../shared/contracts/system-graph";
+import { contractTypeSchema } from "../../shared/contracts/contracts-registry";
+import { changeSetSchema } from "../../shared/contracts/impact-analysis";
 import { githubRequest } from "../repositories/github";
 import { redact } from "../../shared/contracts/traces";
 import { ApiError, notFound, badRequest } from "../api/errors";
@@ -483,6 +490,447 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
         args.projectId,
       )(),
   );
+  server.registerTool(
+    "assurance_context",
+    {
+      description:
+        "Retrieve compact change-assurance context for the authorized workspace: latest system snapshot summary, registered contracts count, and coverage limitations.",
+      inputSchema: {
+        projectId: projectSelection,
+        outputChars: budget,
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) =>
+      guard(
+        "investigations:read",
+        async (selected) => {
+          let snapshotSummary: Record<string, unknown> | null;
+          try {
+            const snap = await getSystemSnapshot(
+              c.env.DB,
+              selected.userId,
+              undefined,
+              selected.projectId,
+            );
+            snapshotSummary = {
+              snapshotId: snap.snapshotId,
+              repositories: snap.repositories.map((r) => ({
+                repositoryId: r.repositoryId,
+                fullName: r.fullName,
+                commitSha: r.commitSha,
+              })),
+              entityCount: snap.entities.length,
+              relationshipCount: snap.relationships.length,
+              contractsDiscovered: snap.contractsDiscovered.slice(0, 20),
+              coverage: snap.coverage,
+            };
+          } catch {
+            snapshotSummary = null;
+          }
+          const contracts = await listContracts(
+            c.env.DB,
+            selected.userId,
+            undefined,
+            selected.projectId,
+          );
+          return result(
+            {
+              status: snapshotSummary ? "READY" : "NO_SNAPSHOT",
+              summary: snapshotSummary
+                ? `Snapshot ${String(snapshotSummary.snapshotId)} covers ${contracts.length} registered contract(s).`
+                : `No system snapshot stored yet; ${contracts.length} registered contract(s).`,
+              snapshot: snapshotSummary,
+              contracts: contracts.slice(0, 20).map((ctr) => ({
+                contractId: ctr.contractId,
+                name: ctr.name,
+                contractType: ctr.contractType,
+                approvalStatus: ctr.approvalStatus,
+                latestVersionId: ctr.latestVersionId,
+              })),
+              totalContracts: contracts.length,
+            },
+            args.outputChars,
+          );
+        },
+        args.projectId,
+      )(),
+  );
+  server.registerTool(
+    "query_system_graph",
+    {
+      description:
+        "Run a bounded, paginated query over the workspace system graph snapshot.",
+      inputSchema: {
+        projectId: projectSelection,
+        query: graphQuerySchema,
+        outputChars: budget,
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) =>
+      guard(
+        "investigations:read",
+        async (selected) => {
+          const data = await queryPersistedSystemGraph(
+            c.env.DB,
+            selected.userId,
+            args.query,
+            selected.projectId,
+          );
+          return result(
+            {
+              status: "OK",
+              summary: `Returned ${data.entities.length} of ${data.totalEntities} entities.`,
+              snapshotId: data.snapshotId,
+              entities: data.entities,
+              relationships: data.relationships,
+              nextCursor: data.nextCursor,
+              totalEntities: data.totalEntities,
+            },
+            args.outputChars,
+          );
+        },
+        args.projectId,
+      )(),
+  );
+  server.registerTool(
+    "get_contracts",
+    {
+      description:
+        "List registered engineering contracts or inspect a specific contract and its immutable versions.",
+      inputSchema: {
+        projectId: projectSelection,
+        contractId: z.string().regex(/^ctr_[a-f0-9]{24}$/).optional(),
+        repositoryId: z.string().min(1).max(128).optional(),
+        outputChars: budget,
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) =>
+      guard(
+        "investigations:read",
+        async (selected) => {
+          if (args.contractId) {
+            const detail = await getContract(
+              c.env.DB,
+              selected.userId,
+              args.contractId,
+              selected.projectId,
+            );
+            return result(
+              {
+                status: "OK",
+                summary: `Contract ${detail.contract.name} (${detail.contract.approvalStatus}), ${detail.versions.length} version(s).`,
+                contract: detail.contract,
+                versions: detail.versions.slice(0, 10).map((v) => ({
+                  versionId: v.versionId,
+                  versionNumber: v.versionNumber,
+                  contentFingerprint: v.contentFingerprint,
+                  sourceCommitSha: v.sourceCommitSha,
+                  createdAt: v.createdAt,
+                })),
+              },
+              args.outputChars,
+            );
+          }
+          const contracts = await listContracts(
+            c.env.DB,
+            selected.userId,
+            args.repositoryId,
+            selected.projectId,
+          );
+          return result(
+            {
+              status: "OK",
+              summary: `${contracts.length} contract(s) registered.`,
+              items: contracts.slice(0, 30),
+              total: contracts.length,
+            },
+            args.outputChars,
+          );
+        },
+        args.projectId,
+      )(),
+  );
+  server.registerTool(
+    "assess_change",
+    {
+      description:
+        "Create a durable, revision-bound Change Record assessment for a change set and derive its deterministic proof obligations.",
+      inputSchema: {
+        projectId: projectSelection,
+        snapshotId: z.string().regex(/^snap_[a-f0-9]{24}$/).optional(),
+        changeSet: changeSetSchema,
+        previousAssessmentId: z.string().regex(/^asmt_[a-f0-9]{24}$/).optional(),
+        outputChars: budget,
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args) =>
+      guard(
+        "investigations:run",
+        async (selected) => {
+          const record = await createChangeAssessment(
+            c.env.DB,
+            selected.userId,
+            `agent:${selected.grantId}`,
+            {
+              snapshotId: args.snapshotId,
+              changeSet: args.changeSet,
+              previousAssessmentId: args.previousAssessmentId,
+              projectId: selected.projectId,
+            },
+          );
+          return result(
+            {
+              status: record.outcome,
+              summary: `Assessment ${record.assessmentId}: ${record.outcome} (${record.obligations.length} obligation(s)).`,
+              assessmentId: record.assessmentId,
+              snapshotId: record.snapshotId,
+              outcome: record.outcome,
+              obligations: record.obligations.slice(0, 20).map((o) => ({
+                obligationId: o.obligationId,
+                validationType: o.validationType,
+                status: o.status,
+                applicableEntityName: o.applicableEntityName,
+                limitation: o.limitation,
+              })),
+              unknowns: record.unknowns,
+            },
+            args.outputChars,
+          );
+        },
+        args.projectId,
+      )(),
+  );
+  server.registerTool(
+    "get_assessment",
+    {
+      description:
+        "Inspect a durable Change Record assurance case, its derived obligations, unknowns, and evidence references.",
+      inputSchema: {
+        projectId: projectSelection,
+        assessmentId: z.string().regex(/^asmt_[a-f0-9]{24}$/),
+        outputChars: budget,
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) =>
+      guard(
+        "investigations:read",
+        async (selected) => {
+          const record = await getChangeRecord(
+            c.env.DB,
+            selected.userId,
+            args.assessmentId,
+            selected.projectId,
+          );
+          return result(
+            {
+              status: record.outcome,
+              summary: `Assessment ${record.assessmentId}: ${record.outcome} (${record.obligations.length} obligation(s)).`,
+              assessmentId: record.assessmentId,
+              snapshotId: record.snapshotId,
+              outcome: record.outcome,
+              supersededByAssessmentId: record.supersededByAssessmentId,
+              obligations: record.obligations.slice(0, 25),
+              evidenceCount: record.evidence.length,
+              unknowns: record.unknowns,
+              exceptions: record.exceptions,
+            },
+            args.outputChars,
+          );
+        },
+        args.projectId,
+      )(),
+  );
+  server.registerTool(
+    "propose_contract",
+    {
+      description:
+        "Propose a missing engineering contract for maintainer review. Always recorded as agent_proposed; cannot self-approve or become authoritative.",
+      inputSchema: {
+        projectId: projectSelection,
+        name: z.string().min(1).max(200),
+        contractType: contractTypeSchema,
+        repositoryId: z.string().min(1).max(128).optional(),
+        sourcePath: repositoryPathSchema.optional(),
+        spec: z.unknown(),
+        outputChars: budget,
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) =>
+      guard(
+        "investigations:run",
+        async (selected) => {
+          const created = await registerContract(
+            c.env.DB,
+            selected.userId,
+            `agent:${selected.grantId}`,
+            "agent",
+            {
+              name: args.name,
+              contractType: args.contractType,
+              format: "json",
+              repositoryId: args.repositoryId,
+              sourcePath: args.sourcePath,
+              approvalStatus: "agent_proposed",
+              spec: args.spec,
+            },
+            selected.projectId,
+          );
+          return result(
+            {
+              status: created.contract.approvalStatus,
+              summary: `Proposed contract ${created.contract.contractId} awaiting maintainer approval.`,
+              contractId: created.contract.contractId,
+              versionId: created.version.versionId,
+              approvalStatus: created.contract.approvalStatus,
+              createdNewVersion: created.createdNewVersion,
+            },
+            args.outputChars,
+          );
+        },
+        args.projectId,
+      )(),
+  );
+  server.registerTool(
+    "request_validation",
+    {
+      description:
+        "Execute a supported deterministic validation (e.g. OpenAPI compatibility) for an obligation on a Change Record and submit the resulting HOSTED_UNATTESTED evidence.",
+      inputSchema: {
+        projectId: projectSelection,
+        assessmentId: z.string().regex(/^asmt_[a-f0-9]{24}$/),
+        obligationId: z.string().regex(/^obl_[a-f0-9]{24}$/),
+        candidateSpec: z.unknown().optional(),
+        outputChars: budget,
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args) =>
+      guard(
+        "investigations:run",
+        async (selected) => {
+          const record = await getChangeRecord(
+            c.env.DB,
+            selected.userId,
+            args.assessmentId,
+            selected.projectId,
+          );
+          const obligation = record.obligations.find((o) => o.obligationId === args.obligationId);
+          if (!obligation) {
+            throw notFound("Obligation not found in this assessment.");
+          }
+          if (obligation.validationType !== "contract_compatibility") {
+            return {
+              ...result({
+                status: "UNSUPPORTED_VALIDATION",
+                summary: `Validation type "${obligation.validationType}" requires an external runner or supervisor.`,
+                obligationId: obligation.obligationId,
+                expectedEvidence: obligation.expectedEvidence,
+              }),
+              isError: true,
+            };
+          }
+          const detail = await getContract(
+            c.env.DB,
+            selected.userId,
+            obligation.requirementRef,
+            selected.projectId,
+          );
+          const baseVerId = detail.contract.approvedVersionId ?? detail.contract.latestVersionId;
+          const verRow = await c.env.DB.prepare(
+            "SELECT raw_spec_json FROM contract_versions WHERE workspace_id=? AND version_id=?",
+          )
+            .bind(selected.userId, baseVerId)
+            .first<{ raw_spec_json: string }>();
+          if (!verRow) throw notFound("Base contract specification not found.");
+
+          const baseSpec = JSON.parse(verRow.raw_spec_json);
+          const candidateSpec = args.candidateSpec ?? baseSpec;
+          const { assessment: compat, envelope } = OPENAPI_COMPATIBILITY_ADAPTER.execute({
+            obligation,
+            baseSpec,
+            candidateSpec,
+            compatibilityPolicy: detail.contract.policy,
+            repositoryId: record.repositoryId,
+            runId: `mcp_${args.assessmentId.slice(5, 17)}`,
+            requestId: `req_${args.obligationId.slice(4, 16)}`,
+            source: "HOSTED_UNATTESTED",
+          });
+
+          const submitted = await submitEvidenceToAssessment(
+            c.env.DB,
+            selected.userId,
+            args.assessmentId,
+            `agent:${selected.grantId}`,
+            envelope,
+            args.obligationId,
+            { trustedSupervisor: false, projectId: selected.projectId, env: c.env },
+          );
+          const updatedObl = submitted.record.obligations.find(
+            (o) => o.obligationId === args.obligationId,
+          );
+          const unresolved = submitted.record.obligations.filter(
+            (o) => !["SATISFIED", "WAIVED_BY_AUTHORIZED_EXCEPTION"].includes(o.status),
+          );
+
+          return result(
+            {
+              status: updatedObl?.status ?? submitted.record.outcome,
+              summary: `Validation ${compat.outcome}: obligation ${args.obligationId} is ${updatedObl?.status}; assessment outcome is ${submitted.record.outcome}.`,
+              assessmentId: submitted.record.assessmentId,
+              outcome: submitted.record.outcome,
+              obligationStatus: updatedObl?.status,
+              evaluation: submitted.evaluations[0],
+              compatibilityOutcome: compat.outcome,
+              findings: compat.findings.slice(0, 15),
+              unresolvedObligationIds: unresolved.map((o) => o.obligationId),
+            },
+            args.outputChars,
+          );
+        },
+        args.projectId,
+      )(),
+  );
   return server;
 }
 export async function handleMcp(c: Context<AppEnv>) {
@@ -547,6 +995,9 @@ export async function handleMcp(c: Context<AppEnv>) {
   const scope =
     wire?.method === "tools/call" &&
     (wire.params?.name === "verify" ||
+      wire.params?.name === "assess_change" ||
+      wire.params?.name === "propose_contract" ||
+      wire.params?.name === "request_validation" ||
       (wire.params?.name === "investigate" &&
         ["execute", "replay"].includes(wire.params.arguments?.mode ?? "analyze")))
       ? "investigations:run"

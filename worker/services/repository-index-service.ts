@@ -3,6 +3,8 @@ import {
   type IndexedFile,
   type RepositoryIndexManifest,
 } from "../../shared/contracts/repository-index";
+import { buildSystemSnapshot } from "../../packages/core/src/system-graph.mjs";
+import { saveSystemSnapshot } from "./system-graph-service";
 import { getOwnedProject } from "../persistence/projects";
 import { conflict, notFound } from "../api/errors";
 import { nowIso } from "../lib/time";
@@ -102,16 +104,58 @@ export async function completeRepositoryIndex(
 ) {
   const result = await db
     .prepare(
-      "UPDATE repository_indexes SET complete=1 WHERE project_id=? AND snapshot_id=? AND files_expected=(SELECT COUNT(*) FROM repository_index_files WHERE project_id=? AND snapshot_id=?) RETURNING snapshot_id",
+      "UPDATE repository_indexes SET complete=1 WHERE project_id=? AND snapshot_id=? AND files_expected=(SELECT COUNT(*) FROM repository_index_files WHERE project_id=? AND snapshot_id=?) RETURNING snapshot_id, manifest_json, commit_sha",
     )
     .bind(projectId, snapshotId, projectId, snapshotId)
-    .first();
+    .first<{ snapshot_id: string; manifest_json: string; commit_sha: string | null }>();
   if (!result)
     throw conflict(
       "INDEX_INCOMPLETE",
       "The index is unavailable until every declared file has arrived.",
     );
-  return { snapshotId, complete: true };
+
+  // Materialize a deterministic, project-scoped SystemSnapshot from the completed repository index.
+  let systemSnapshotId: string | null = null;
+  const project = await db
+    .prepare("SELECT owner_user_id FROM projects WHERE id=?")
+    .bind(projectId)
+    .first<{ owner_user_id: string }>();
+  if (project) {
+    const repo = await db
+      .prepare("SELECT repository_id, full_name FROM project_repositories WHERE project_id=?")
+      .bind(projectId)
+      .first<{ repository_id: number | null; full_name: string }>();
+    const fileRows = await db
+      .prepare(
+        "SELECT metadata_json FROM repository_index_files WHERE project_id=? AND snapshot_id=? ORDER BY path LIMIT 5000",
+      )
+      .bind(projectId, snapshotId)
+      .all<{ metadata_json: string }>();
+    const manifest = repositoryIndexManifestSchema.parse(JSON.parse(result.manifest_json));
+    const files = fileRows.results.map((r) => JSON.parse(r.metadata_json) as IndexedFile);
+    const snapshot = buildSystemSnapshot({
+      workspaceId: project.owner_user_id,
+      repository: {
+        repositoryId: projectId,
+        githubRepoId: repo?.repository_id ?? null,
+        fullName: repo?.full_name ?? projectId,
+        commitSha: result.commit_sha ?? manifest.commit ?? null,
+      },
+      index: {
+        snapshotId: manifest.snapshotId,
+        commit: manifest.commit,
+        packages: manifest.packages,
+        files,
+        coverage: manifest.coverage,
+      },
+      createdAt: nowIso(),
+      createdBy: "repository-index",
+    });
+    await saveSystemSnapshot(db, project.owner_user_id, snapshot, projectId);
+    systemSnapshotId = snapshot.snapshotId;
+  }
+
+  return { snapshotId, complete: true, systemSnapshotId };
 }
 export async function getRepositoryIndex(
   db: D1Database,

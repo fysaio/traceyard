@@ -115,11 +115,10 @@ test("MCP connects first and grants project access later in the browser", async 
       }),
     );
     expect(await backgroundGet).toBe(200);
-    expect((await sdk.listTools()).tools.map((tool) => tool.name)).toEqual([
-      "investigate",
-      "inspect",
-      "verify",
-    ]);
+    expect((await sdk.listTools()).tools.map((tool) => tool.name)).toEqual(
+      expect.arrayContaining(["investigate", "inspect", "verify"]),
+    );
+    expect((await sdk.listTools()).tools).toHaveLength(10);
     const first = await sdk.callTool({
       name: "investigate",
       arguments: { mode: "analyze", question: "Inspect browser authorization evidence" },
@@ -158,7 +157,7 @@ test("MCP connects first and grants project access later in the browser", async 
       expect(frame.done).toBe(false);
       expect(new TextDecoder().decode(frame.value)).toContain(": keep-alive");
     }
-    expect((await sdk.listTools()).tools).toHaveLength(3);
+    expect((await sdk.listTools()).tools).toHaveLength(10);
     expect(gets).toBe(1);
     expect(errors).toEqual([]);
     await sdk.close();

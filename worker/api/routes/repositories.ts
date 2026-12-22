@@ -27,6 +27,7 @@ import { getRequestContext, readJsonBody, type AppEnv } from "../middleware";
 import { nowIso } from "../../lib/time";
 import { sha256Hex, randomId } from "../../lib/crypto";
 import { canonicalJson } from "../../../shared/contracts/evidence";
+import { processMergeGroupEvent } from "../../services/merge-group-service";
 import type { RepositoryRecord, RepositoryJob } from "../../../shared/repository/contracts";
 interface GitHubRepo {
   id: number;
@@ -72,7 +73,16 @@ export function createRepositoryRoutes(fetcher: typeof fetch = fetch) {
           head_repository: { id: number };
           conclusion: string | null;
         };
+        merge_group?: {
+          head_sha: string;
+          base_sha?: string;
+          head_ref?: string;
+          constituent_pulls?: Array<{ number: number; head_sha?: string }>;
+        };
       };
+    if (event === "merge_group" && b.repository && b.merge_group && /^[a-f0-9]{40}$/.test(b.merge_group.head_sha)) {
+      await processMergeGroupEvent(c.env, b, fetcher);
+    }
     if (event === "push" && b.repository && !b.deleted && /^[a-f0-9]{40}$/.test(b.after ?? "")) {
       const repo = await c.env.DB.prepare(
         "SELECT r.* FROM project_repositories r JOIN github_installations g ON g.id=r.installation_id WHERE r.repository_id=? AND g.suspended=0",
