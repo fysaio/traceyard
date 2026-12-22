@@ -425,6 +425,12 @@ async function fetchCompleteTreeManifest(
         `Tree ${treeSha} contains an entry with an empty path.`,
       );
     }
+    if (item.type === "tree" && (!item.sha || !SHA40_RE.test(item.sha))) {
+      throw new TreeDiffBudgetOrIntegrityError(
+        "INVALID_TREE_ENTRY",
+        `Subtree "${item.path}" has invalid tree SHA.`,
+      );
+    }
     if (item.type === "tree") continue;
     addTreeLeafEntry(manifest, item.path, item, tracker);
   }

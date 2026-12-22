@@ -266,6 +266,70 @@ describe("Aggregate-first composition assurance", () => {
         expect(failBadSha.errorCode).toBe("INCONSISTENT_TREE_OBJECT");
       }
 
+      // Case C2: Missing recursive root identity -> fail closed
+      const missingRecursiveRootShaFetch: typeof fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith(`/git/trees/${baseTreeSha}?recursive=1`)) {
+          return new Response(JSON.stringify({ truncated: false, tree: [] }), { status: 200 });
+        }
+        return fallbackFetch(input);
+      };
+      const failMissingRecursiveRootSha = await fetchAggregateTreeDiff(
+        missingRecursiveRootShaFetch,
+        "org/repo",
+        baseSha,
+        headSha,
+      );
+      expect(failMissingRecursiveRootSha.complete).toBe(false);
+      if (!failMissingRecursiveRootSha.complete) {
+        expect(failMissingRecursiveRootSha.errorCode).toBe("INCONSISTENT_TREE_OBJECT");
+      }
+
+      // Case C3: Missing nested identity in a recursive response -> fail closed
+      const missingRecursiveNestedShaFetch: typeof fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith(`/git/trees/${baseTreeSha}?recursive=1`)) {
+          return new Response(
+            JSON.stringify({
+              sha: baseTreeSha,
+              truncated: false,
+              tree: [{ path: "packages", mode: "040000", type: "tree" }],
+            }),
+            { status: 200 },
+          );
+        }
+        return fallbackFetch(input);
+      };
+      const failMissingRecursiveNestedSha = await fetchAggregateTreeDiff(
+        missingRecursiveNestedShaFetch,
+        "org/repo",
+        baseSha,
+        headSha,
+      );
+      expect(failMissingRecursiveNestedSha.complete).toBe(false);
+      if (!failMissingRecursiveNestedSha.complete) {
+        expect(failMissingRecursiveNestedSha.errorCode).toBe("INVALID_TREE_ENTRY");
+      }
+
+      // Case C4: Missing identity in a non-recursive subtree response -> fail closed
+      const missingSubtreeShaFetch: typeof fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith(`/git/trees/${headTreeSha}`)) {
+          return new Response(JSON.stringify({ truncated: false, tree: [] }), { status: 200 });
+        }
+        return fallbackFetch(input);
+      };
+      const failMissingSubtreeSha = await fetchAggregateTreeDiff(
+        missingSubtreeShaFetch,
+        "org/repo",
+        baseSha,
+        headSha,
+      );
+      expect(failMissingSubtreeSha.complete).toBe(false);
+      if (!failMissingSubtreeSha.complete) {
+        expect(failMissingSubtreeSha.errorCode).toBe("INCONSISTENT_TREE_OBJECT");
+      }
+
       // Case D: Request budget exhaustion -> fail closed
       const failBudget = await fetchAggregateTreeDiff(fallbackFetch, "org/repo", baseSha, headSha, {
         maxRequests: 4,
@@ -653,6 +717,23 @@ describe("Aggregate-first composition assurance", () => {
         status: "completed",
         conclusion: "success",
       });
+
+      // Terminal-state regression: ordinary evidence callbacks never revive a finalized event.
+      const checkCountAfterSuccess = checkUpdates.length;
+      for (const terminalStatus of ["FAILED", "BLOCKED", "COMPLETED", "CANCELLED"]) {
+        await env.DB.prepare("UPDATE merge_group_events SET status=? WHERE event_id=?")
+          .bind(terminalStatus, mg1.eventId)
+          .run();
+        const terminalFinalization = await finalizeMergeGroupAssessment(
+          ghEnv,
+          user.userId,
+          mg1.assessmentId!,
+          mockFetch,
+        );
+        expect(terminalFinalization.finalized).toBe(false);
+        expect(terminalFinalization.status).toBe(terminalStatus);
+        expect(checkUpdates).toHaveLength(checkCountAfterSuccess);
+      }
 
       // 4. destroyed event cannot be reversed by late evidence or delayed checks_requested
       const headSha2 = "2".repeat(40);

@@ -1,5 +1,6 @@
 import { assessComposition, type AggregateContractDelta } from "../../packages/core/src/composition-engine.mjs";
 import { compositionAssessmentSchema } from "../../shared/contracts/composition";
+import type { CompositionAssessment } from "../../shared/contracts/composition";
 import type { EngineeringContractRecord } from "../../shared/contracts/contracts-registry";
 import type { ChangeSet } from "../../shared/contracts/impact-analysis";
 import { randomId } from "../lib/crypto";
@@ -961,7 +962,7 @@ export async function finalizeMergeGroupAssessment(
   const mgRow = await env.DB.prepare(
     `SELECT m.event_id, m.repository_id, m.head_sha, m.base_sha, m.base_tree_sha, m.head_tree_sha,
             m.diff_fingerprint, m.aggregate_diff_json, m.tree_complete, m.status, m.check_run_id,
-            m.composition_id, r.project_id, r.full_name, r.installation_id
+            m.composition_id, m.outcome, r.project_id, r.full_name, r.installation_id
      FROM merge_group_events m
      JOIN project_repositories r ON r.repository_id = m.repository_id
      JOIN projects p ON p.id = r.project_id
@@ -980,6 +981,7 @@ export async function finalizeMergeGroupAssessment(
       aggregate_diff_json: string | null;
       tree_complete: number;
       status: string;
+      outcome: string | null;
       check_run_id: number | null;
       composition_id: string | null;
       project_id: string;
@@ -987,16 +989,87 @@ export async function finalizeMergeGroupAssessment(
       installation_id: number | null;
     }>();
 
-  if (!mgRow || mgRow.status === "CANCELLED") {
+  if (!mgRow || mgRow.status !== "ASSESSING") {
     return {
       finalized: false,
       status: mgRow?.status ?? null,
-      outcome: null,
+      outcome: mgRow?.outcome ?? null,
       checkRunId: mgRow?.check_run_id ?? null,
     };
   }
 
   if (mgRow.tree_complete !== 1 || !mgRow.aggregate_diff_json) {
+    return {
+      finalized: false,
+      status: mgRow.status,
+      outcome: "INSUFFICIENT_EVIDENCE",
+      checkRunId: mgRow.check_run_id,
+    };
+  }
+
+  const compositionRow = mgRow.composition_id
+    ? await env.DB.prepare(
+        `SELECT composition_id, merge_group_commit, base_commit, outcome, assessment_json
+         FROM composition_assessments
+         WHERE workspace_id=? AND composition_id=?`,
+      )
+        .bind(workspaceId, mgRow.composition_id)
+        .first<{
+          composition_id: string;
+          merge_group_commit: string;
+          base_commit: string | null;
+          outcome: string;
+          assessment_json: string;
+        }>()
+    : null;
+
+  let persistedComposition: CompositionAssessment;
+  try {
+    persistedComposition = compositionAssessmentSchema.parse(
+      compositionRow ? JSON.parse(compositionRow.assessment_json) : null,
+    );
+  } catch {
+    return {
+      finalized: false,
+      status: mgRow.status,
+      outcome: "INSUFFICIENT_EVIDENCE",
+      checkRunId: mgRow.check_run_id,
+    };
+  }
+
+  const aggregateBinding = persistedComposition.aggregateChangeSet;
+  const compositionMatchesEvent =
+    persistedComposition.compositionId === mgRow.composition_id &&
+    persistedComposition.mergeGroupCommit === mgRow.head_sha &&
+    (persistedComposition.baseCommit ?? null) === (mgRow.base_sha ?? null) &&
+    (persistedComposition.baseTreeSha ?? null) === (mgRow.base_tree_sha ?? null) &&
+    (persistedComposition.headTreeSha ?? null) === (mgRow.head_tree_sha ?? null) &&
+    (persistedComposition.aggregateDiffFingerprint ?? null) === (mgRow.diff_fingerprint ?? null) &&
+    (!aggregateBinding ||
+      (aggregateBinding.baseCommit === (mgRow.base_sha ?? null) &&
+        aggregateBinding.headCommit === mgRow.head_sha &&
+        (aggregateBinding.baseTreeSha ?? null) === (mgRow.base_tree_sha ?? null) &&
+        (aggregateBinding.headTreeSha ?? null) === (mgRow.head_tree_sha ?? null) &&
+        (aggregateBinding.aggregateDiffFingerprint ?? null) === (mgRow.diff_fingerprint ?? null)));
+
+  if (!compositionMatchesEvent) {
+    return {
+      finalized: false,
+      status: mgRow.status,
+      outcome: "INSUFFICIENT_EVIDENCE",
+      checkRunId: mgRow.check_run_id,
+    };
+  }
+
+  const hasBreakingConflict = persistedComposition.conflicts.some(
+    (conflict) => conflict.severity === "breaking",
+  );
+  if (persistedComposition.outcome === "VIOLATION" || hasBreakingConflict) {
+    // A persisted aggregate violation may be finalized as failure, but never as success.
+    // Coverage-limited compositions remain assessing and require an explicit reassessment path.
+  } else if (
+    persistedComposition.coverageLimitations.length > 0
+  ) {
     return {
       finalized: false,
       status: mgRow.status,
@@ -1027,7 +1100,7 @@ export async function finalizeMergeGroupAssessment(
   let checkConclusion: "success" | "failure" | "action_required" | undefined;
   let summary = verification.reason;
 
-  if (verification.outcome === "VIOLATION") {
+  if (persistedComposition.outcome === "VIOLATION" || hasBreakingConflict || verification.outcome === "VIOLATION") {
     nextOutcome = "VIOLATION";
     nextStatus = "FAILED";
     checkStatus = "completed";
@@ -1055,12 +1128,18 @@ export async function finalizeMergeGroupAssessment(
 
   let checkRunId = mgRow.check_run_id;
   if (mgRow.installation_id) {
-    // Re-check CANCELLED before calling GitHub
+    // Re-check active eligibility before calling GitHub. Ordinary evidence may only
+    // finalize an event that is still assessing.
     const fresh = await env.DB.prepare("SELECT status FROM merge_group_events WHERE event_id=?")
       .bind(mgRow.event_id)
       .first<{ status: string }>();
-    if (fresh?.status === "CANCELLED") {
-      return { finalized: false, status: "CANCELLED", outcome: "INSUFFICIENT_EVIDENCE", checkRunId };
+    if (fresh?.status !== "ASSESSING") {
+      return {
+        finalized: false,
+        status: fresh?.status ?? mgRow.status,
+        outcome: mgRow.outcome ?? null,
+        checkRunId,
+      };
     }
     checkRunId = await upsertGitHubCheckRun(
       env,
@@ -1087,7 +1166,7 @@ export async function finalizeMergeGroupAssessment(
   const updateRes = await env.DB.prepare(
     `UPDATE merge_group_events
      SET status=?, outcome=?, check_run_id=?, updated_at=?
-     WHERE event_id=? AND status != 'CANCELLED'`,
+     WHERE event_id=? AND status='ASSESSING'`,
   )
     .bind(nextStatus, nextOutcome, checkRunId, nowIso(), mgRow.event_id)
     .run();
@@ -1118,9 +1197,16 @@ export async function finalizeMergeGroupAssessment(
 
   if (mgRow.composition_id && nextOutcome !== "INSUFFICIENT_EVIDENCE") {
     await env.DB.prepare(
-      `UPDATE composition_assessments SET outcome=? WHERE workspace_id=? AND composition_id=?`,
+      `UPDATE composition_assessments
+       SET outcome=?, assessment_json=?
+       WHERE workspace_id=? AND composition_id=?`,
     )
-      .bind(nextOutcome, workspaceId, mgRow.composition_id)
+      .bind(
+        nextOutcome,
+        JSON.stringify({ ...persistedComposition, outcome: nextOutcome }),
+        workspaceId,
+        mgRow.composition_id,
+      )
       .run();
   }
 

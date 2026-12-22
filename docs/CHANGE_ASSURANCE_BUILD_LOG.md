@@ -157,3 +157,16 @@ Base commit on `origin/main`: `bdf55cf54e882148e936a080f2927c2043ce4842`
 - **Hosted attestation**: `HOSTED_ATTESTED` remains distinct from `HOSTED_UNATTESTED`; a trusted supervisor/reporting path is still required before hosted execution emits `HOSTED_ATTESTED` evidence automatically.
 - **Pre-existing Windows baseline failures**: 13 unit tests in 7 pre-existing files (`agent-runner`, `cli-mcp`, `cli-setup`, `cli`, `local-evidence`, `request-runner`, `telemetry-relay`) fail on the Windows host as recorded at Stage 0.
 - **Local CLI parity**: local `packages/cli/src/mcp.mjs` retains existing investigation/check tools; wiring the new assurance core modules directly into CLI subcommands is a straightforward follow-up.
+
+
+- **Final Merge-Group Decision Integrity Correction** (starting commit `3ec16eb`):
+  - **Lifecycle eligibility** (`worker/services/merge-group-service.ts`): ordinary evidence finalization now proceeds only for `ASSESSING` events; `FAILED`, `BLOCKED`, `COMPLETED`, and `CANCELLED` events are not revived. The final database transition is conditional on `status='ASSESSING'`.
+  - **Persisted composition binding** (`worker/services/merge-group-service.ts`): finalization parses and validates `composition_assessments.assessment_json` against the event’s composition ID, head/base commits, tree SHAs, and aggregate diff fingerprint. Breaking conflicts and coverage limitations cannot produce a successful Check Run. The persisted JSON is updated together with the final composition outcome.
+  - **Git-tree identity** (`worker/services/git-tree-diff-service.ts`): recursive tree responses now validate nested subtree SHAs; missing or malformed identities fail closed.
+  - **Regression coverage** (`tests/integration/aggregate-merge-group.test.ts`): added missing recursive-root, recursive-nested, and non-recursive tree identity cases, plus terminal-state non-revival coverage.
+  - **Verification**:
+    - Changed-file ESLint: **PASS**.
+    - Aggregate merge-group integration suite: **9/9 tests PASS**.
+    - Full integration suite: **29/29 files, 175/175 tests PASS**.
+    - `npm run typecheck`, `npm run build`, and `npm run build:managed`: **BLOCKED by pre-existing type errors** in `tests/integration/assurance-hardening.test.ts` and `tests/integration/merge-group.test.ts` (`Env.GITHUB_APP_WEBHOOK_SECRET` is absent from generated `Env`).
+    - Full unit suite with one worker: **40/40 files, 299/299 tests PASS**.
