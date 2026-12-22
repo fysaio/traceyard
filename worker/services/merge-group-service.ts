@@ -1,14 +1,22 @@
-import { assessComposition } from "../../packages/core/src/composition-engine.mjs";
-import {
-  compositionAssessmentSchema,
-  type CompositionCandidate,
-} from "../../shared/contracts/composition";
+import { assessComposition, type AggregateContractDelta } from "../../packages/core/src/composition-engine.mjs";
+import { compositionAssessmentSchema } from "../../shared/contracts/composition";
 import type { EngineeringContractRecord } from "../../shared/contracts/contracts-registry";
+import type { ChangeSet } from "../../shared/contracts/impact-analysis";
 import { randomId } from "../lib/crypto";
 import { nowIso } from "../lib/time";
-import { githubRequest } from "../repositories/github";
-import { verifyCombinedChangeRecord } from "./change-record-service";
+import { githubRequest, installationAccessToken } from "../repositories/github";
+import {
+  createChangeAssessment,
+  verifyCombinedChangeRecord,
+  type AuthoritativeAggregateDiffManifest,
+} from "./change-record-service";
 import { listContracts } from "./contract-registry-service";
+import {
+  fetchAggregateTreeDiff,
+  fetchImmutableGitBlob,
+  type AggregateTreeDiffEntry,
+  type GitTreeEntry,
+} from "./git-tree-diff-service";
 import { getSystemSnapshot } from "./system-graph-service";
 
 export interface MergeGroupWebhookPayload {
@@ -23,12 +31,259 @@ export interface MergeGroupWebhookPayload {
   };
 }
 
-function decodeBase64Json(content: string): unknown {
-  const cleaned = content.replace(/\s+/g, "");
-  const decoded = new TextDecoder().decode(
-    Uint8Array.from(atob(cleaned), (ch) => ch.charCodeAt(0)),
-  );
-  return JSON.parse(decoded);
+const SHA40_RE = /^[a-f0-9]{40}$/;
+const UNREGISTERED_CONTRACT_PATH_RE =
+  /(?:^|\/)(?:openapi|swagger|asyncapi)\.(?:json|ya?ml)$|\.schema\.json$|\.proto$|\.graphqls?$|schema\.sql$/i;
+
+function parseJsonSpec(text: string | null): { ok: true; spec: unknown } | { ok: false; reason: string } {
+  if (!text) return { ok: false, reason: "Specification blob is empty or binary." };
+  try {
+    return { ok: true, spec: JSON.parse(text) };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Contract JSON parse failed: ${err instanceof Error ? err.message : "invalid JSON"}`,
+    };
+  }
+}
+
+async function upsertGitHubCheckRun(
+  env: Env,
+  installationId: number,
+  fullName: string,
+  existingCheckRunId: number | null,
+  body: {
+    head_sha: string;
+    status: "in_progress" | "completed";
+    conclusion?: "success" | "failure" | "action_required" | "cancelled";
+    external_id: string;
+    output: { title: string; summary: string };
+  },
+  fetcher: typeof fetch,
+): Promise<number | null> {
+  try {
+    if (existingCheckRunId) {
+      const updated = await githubRequest<{ id?: number }>(
+        env,
+        installationId,
+        `/repos/${fullName}/check-runs/${existingCheckRunId}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+        fetcher,
+      );
+      return updated?.id ?? existingCheckRunId;
+    }
+    const created = await githubRequest<{ id?: number }>(
+      env,
+      installationId,
+      `/repos/${fullName}/check-runs`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Traceyard Merge Group Assurance",
+          ...body,
+        }),
+      },
+      fetcher,
+    );
+    return created?.id ?? null;
+  } catch {
+    return existingCheckRunId;
+  }
+}
+
+async function fetchOptionalPrAttribution(
+  env: Env,
+  installationId: number,
+  fullName: string,
+  headSha: string,
+  fetcher: typeof fetch,
+): Promise<{ available: boolean; pullNumbers: number[] }> {
+  try {
+    const pulls = await githubRequest<Array<{ number: number }>>(
+      env,
+      installationId,
+      `/repos/${fullName}/commits/${headSha}/pulls?per_page=100`,
+      {},
+      fetcher,
+    );
+    if (!Array.isArray(pulls)) return { available: false, pullNumbers: [] };
+    return {
+      available: true,
+      pullNumbers: pulls.map((p) => p.number).filter((n) => Number.isInteger(n)),
+    };
+  } catch {
+    return { available: false, pullNumbers: [] };
+  }
+}
+
+async function deriveContractDeltasFromTree(
+  fetcher: typeof fetch,
+  repository: string,
+  token: string,
+  contracts: Array<EngineeringContractRecord & { rawSpec?: unknown }>,
+  baseManifest: Map<string, GitTreeEntry>,
+  headManifest: Map<string, GitTreeEntry>,
+  diffEntries: AggregateTreeDiffEntry[],
+): Promise<{
+  contractDeltas: AggregateContractDelta[];
+  coverageLimitations: string[];
+}> {
+  const contractDeltas: AggregateContractDelta[] = [];
+  const coverageLimitations: string[] = [];
+  const diffByPath = new Map(diffEntries.map((e) => [e.path, e]));
+  const registeredPaths = new Set<string>();
+
+  for (const contract of contracts) {
+    if (!contract.sourcePath) continue;
+    registeredPaths.add(contract.sourcePath);
+
+    const diffEntry = diffByPath.get(contract.sourcePath);
+    if (!diffEntry) continue;
+
+    if (diffEntry.isSymlink || diffEntry.isSubmodule) {
+      coverageLimitations.push(
+        `Registered contract "${contract.name}" at "${contract.sourcePath}" is a symlink or submodule and cannot be inspected safely.`,
+      );
+      continue;
+    }
+
+    const baseEntry = baseManifest.get(contract.sourcePath) ?? null;
+    const headEntry = headManifest.get(contract.sourcePath) ?? null;
+
+    // Deleted path: check for unambiguous 1:1 rename (identical blob SHA in added entries)
+    if (baseEntry && !headEntry) {
+      const shaMatches = diffEntries.filter(
+        (e) =>
+          e.changeType === "added" &&
+          !e.isSymlink &&
+          !e.isSubmodule &&
+          e.headSha === baseEntry.sha,
+      );
+      if (shaMatches.length === 1) {
+        const renamedEntry = shaMatches[0]!;
+        registeredPaths.add(renamedEntry.path);
+        contractDeltas.push({
+          contractId: contract.contractId,
+          contractName: contract.name,
+          contractType: contract.contractType,
+          sourcePath: renamedEntry.path,
+          changeKind: "renamed",
+          identityPreserved: true,
+        });
+        continue;
+      }
+      if (shaMatches.length > 1) {
+        coverageLimitations.push(
+          `Registered contract "${contract.name}" at "${contract.sourcePath}" had ambiguous rename candidates (${shaMatches.length} identical blobs).`,
+        );
+      }
+      contractDeltas.push({
+        contractId: contract.contractId,
+        contractName: contract.name,
+        contractType: contract.contractType,
+        sourcePath: contract.sourcePath,
+        changeKind: "deleted",
+      });
+      continue;
+    }
+
+    // Added contract
+    if (!baseEntry && headEntry) {
+      const headBlob = await fetchImmutableGitBlob(fetcher, repository, headEntry.sha, { token });
+      if (!headBlob.ok || headBlob.isBinary || headBlob.isLfsPointer) {
+        coverageLimitations.push(
+          `Added contract "${contract.name}" at "${contract.sourcePath}" could not be read (${!headBlob.ok ? headBlob.errorMessage : headBlob.isLfsPointer ? "Git LFS pointer" : "binary file"}).`,
+        );
+        continue;
+      }
+      const parsedHead = parseJsonSpec(headBlob.text);
+      if (!parsedHead.ok) {
+        coverageLimitations.push(`Added contract "${contract.name}": ${parsedHead.reason}`);
+        continue;
+      }
+      contractDeltas.push({
+        contractId: contract.contractId,
+        contractName: contract.name,
+        contractType: contract.contractType,
+        sourcePath: contract.sourcePath,
+        changeKind: "added",
+        headSpec: parsedHead.spec,
+      });
+      continue;
+    }
+
+    // Modified contract: read BOTH base and head by immutable blob SHA
+    if (baseEntry && headEntry) {
+      if (contract.contractType !== "openapi") {
+        coverageLimitations.push(
+          `Modified contract "${contract.name}" (${contract.contractType}) has no compatibility adapter.`,
+        );
+        contractDeltas.push({
+          contractId: contract.contractId,
+          contractName: contract.name,
+          contractType: contract.contractType,
+          sourcePath: contract.sourcePath,
+          changeKind: "modified",
+          unsupportedReason: `Contract type "${contract.contractType}" is unsupported.`,
+        });
+        continue;
+      }
+
+      const [baseBlob, headBlob] = await Promise.all([
+        fetchImmutableGitBlob(fetcher, repository, baseEntry.sha, { token }),
+        fetchImmutableGitBlob(fetcher, repository, headEntry.sha, { token }),
+      ]);
+
+      if (!baseBlob.ok || baseBlob.isBinary || baseBlob.isLfsPointer) {
+        coverageLimitations.push(
+          `Base revision of contract "${contract.name}" at ${baseEntry.sha} could not be read (${!baseBlob.ok ? baseBlob.errorMessage : baseBlob.isLfsPointer ? "Git LFS pointer" : "binary file"}).`,
+        );
+        continue;
+      }
+      if (!headBlob.ok || headBlob.isBinary || headBlob.isLfsPointer) {
+        coverageLimitations.push(
+          `Head revision of contract "${contract.name}" at ${headEntry.sha} could not be read (${!headBlob.ok ? headBlob.errorMessage : headBlob.isLfsPointer ? "Git LFS pointer" : "binary file"}).`,
+        );
+        continue;
+      }
+
+      const parsedBase = parseJsonSpec(baseBlob.text);
+      const parsedHead = parseJsonSpec(headBlob.text);
+      if (!parsedBase.ok || !parsedHead.ok) {
+        coverageLimitations.push(
+          `Contract "${contract.name}" could not be parsed: ${!parsedBase.ok ? parsedBase.reason : !parsedHead.ok ? parsedHead.reason : ""}`,
+        );
+        continue;
+      }
+
+      contractDeltas.push({
+        contractId: contract.contractId,
+        contractName: contract.name,
+        contractType: contract.contractType,
+        sourcePath: contract.sourcePath,
+        changeKind: "modified",
+        baseSpec: parsedBase.spec,
+        headSpec: parsedHead.spec,
+      });
+    }
+  }
+
+  // Flag unregistered contract-like surfaces so they never silently disappear from coverage accounting
+  for (const entry of diffEntries) {
+    if (registeredPaths.has(entry.path)) continue;
+    if (UNREGISTERED_CONTRACT_PATH_RE.test(entry.path)) {
+      coverageLimitations.push(
+        `Unregistered contract-like surface modified at "${entry.path}"; register contract or add coverage.`,
+      );
+    }
+  }
+
+  return { contractDeltas, coverageLimitations };
 }
 
 export async function processMergeGroupEvent(
@@ -40,13 +295,14 @@ export async function processMergeGroupEvent(
   status: string;
   outcome: string | null;
   compositionId: string | null;
+  assessmentId: string | null;
   checkRunId: number | null;
-  membershipComplete?: boolean;
+  treeComplete: boolean;
   deduplicated?: boolean;
 }> {
   const repoId = payload.repository?.id;
   const mg = payload.merge_group;
-  if (!repoId || !mg || !/^[a-f0-9]{40}$/.test(mg.head_sha)) {
+  if (!repoId || !mg || !SHA40_RE.test(mg.head_sha)) {
     throw new Error("Invalid merge_group webhook payload.");
   }
 
@@ -54,7 +310,8 @@ export async function processMergeGroupEvent(
   const now = nowIso();
 
   const existing = await env.DB.prepare(
-    "SELECT event_id, status, outcome, composition_id, check_run_id, membership_complete FROM merge_group_events WHERE repository_id=? AND head_sha=?",
+    `SELECT event_id, status, outcome, composition_id, assessment_id, check_run_id, tree_complete
+     FROM merge_group_events WHERE repository_id=? AND head_sha=?`,
   )
     .bind(repoId, mg.head_sha)
     .first<{
@@ -62,38 +319,41 @@ export async function processMergeGroupEvent(
       status: string;
       outcome: string | null;
       composition_id: string | null;
+      assessment_id: string | null;
       check_run_id: number | null;
-      membership_complete: number;
+      tree_complete: number;
     }>();
 
-  // Out-of-order / duplicate guard:
-  // Never revive a destroyed (CANCELLED) merge group via a delayed checks_requested event.
-  if (existing) {
-    if (existing.status === "CANCELLED" && action !== "destroyed") {
-      return {
-        eventId: existing.event_id,
-        status: existing.status,
-        outcome: existing.outcome,
-        compositionId: existing.composition_id,
-        checkRunId: existing.check_run_id,
-        membershipComplete: Boolean(existing.membership_complete),
-        deduplicated: true,
-      };
-    }
-    if (
-      action === "checks_requested" &&
-      ["COMPLETED", "FAILED", "ASSESSED", "BLOCKED"].includes(existing.status)
-    ) {
-      return {
-        eventId: existing.event_id,
-        status: existing.status,
-        outcome: existing.outcome,
-        compositionId: existing.composition_id,
-        checkRunId: existing.check_run_id,
-        membershipComplete: Boolean(existing.membership_complete),
-        deduplicated: true,
-      };
-    }
+  // Terminal-state guard: never revive a destroyed (CANCELLED) merge group.
+  if (existing && existing.status === "CANCELLED" && action !== "destroyed") {
+    return {
+      eventId: existing.event_id,
+      status: existing.status,
+      outcome: existing.outcome,
+      compositionId: existing.composition_id,
+      assessmentId: existing.assessment_id,
+      checkRunId: existing.check_run_id,
+      treeComplete: Boolean(existing.tree_complete),
+      deduplicated: true,
+    };
+  }
+
+  // Only deduplicate terminal COMPLETED / FAILED states; pending/ASSESSING can be re-evaluated.
+  if (
+    existing &&
+    action === "checks_requested" &&
+    ["COMPLETED", "FAILED"].includes(existing.status)
+  ) {
+    return {
+      eventId: existing.event_id,
+      status: existing.status,
+      outcome: existing.outcome,
+      compositionId: existing.composition_id,
+      assessmentId: existing.assessment_id,
+      checkRunId: existing.check_run_id,
+      treeComplete: Boolean(existing.tree_complete),
+      deduplicated: true,
+    };
   }
 
   const eventId = existing?.event_id ?? randomId("mge");
@@ -101,10 +361,12 @@ export async function processMergeGroupEvent(
   if (action === "destroyed") {
     await env.DB.prepare(
       `INSERT INTO merge_group_events(
-        event_id, repository_id, head_sha, base_sha, head_ref, action, status, outcome, membership_complete, created_at, updated_at
-      ) VALUES(?,?,?,?,?,?,?,?,0,?,?)
+        event_id, repository_id, head_sha, base_sha, head_ref, action, status, outcome,
+        membership_complete, tree_complete, created_at, updated_at
+      ) VALUES(?,?,?,?,?,?,?,?,0,0,?,?)
       ON CONFLICT(repository_id, head_sha) DO UPDATE SET
-        action='destroyed', status='CANCELLED', outcome='INSUFFICIENT_EVIDENCE', membership_complete=0, updated_at=excluded.updated_at`,
+        action='destroyed', status='CANCELLED', outcome='INSUFFICIENT_EVIDENCE',
+        membership_complete=0, tree_complete=0, updated_at=excluded.updated_at`,
     )
       .bind(
         eventId,
@@ -125,17 +387,23 @@ export async function processMergeGroupEvent(
       status: "CANCELLED",
       outcome: "INSUFFICIENT_EVIDENCE",
       compositionId: existing?.composition_id ?? null,
+      assessmentId: existing?.assessment_id ?? null,
       checkRunId: existing?.check_run_id ?? null,
-      membershipComplete: false,
+      treeComplete: false,
     };
   }
 
   await env.DB.prepare(
     `INSERT INTO merge_group_events(
-      event_id, repository_id, head_sha, base_sha, head_ref, action, status, membership_complete, created_at, updated_at
-    ) VALUES(?,?,?,?,?,?,?,0,?,?)
+      event_id, repository_id, head_sha, base_sha, head_ref, action, status,
+      membership_complete, tree_complete, created_at, updated_at
+    ) VALUES(?,?,?,?,?,?,?,0,0,?,?)
     ON CONFLICT(repository_id, head_sha) DO UPDATE SET
-      action=excluded.action, status='ASSESSING', updated_at=excluded.updated_at`,
+      action=excluded.action,
+      base_sha=COALESCE(excluded.base_sha, merge_group_events.base_sha),
+      status='ASSESSING',
+      updated_at=excluded.updated_at
+    WHERE merge_group_events.status != 'CANCELLED'`,
   )
     .bind(
       eventId,
@@ -167,7 +435,7 @@ export async function processMergeGroupEvent(
 
   if (!repo || !repo.installation_id) {
     await env.DB.prepare(
-      "UPDATE merge_group_events SET status='BLOCKED', outcome='INSUFFICIENT_EVIDENCE', error_message=?, updated_at=? WHERE event_id=?",
+      "UPDATE merge_group_events SET status='BLOCKED', outcome='INSUFFICIENT_EVIDENCE', error_message=?, updated_at=? WHERE event_id=? AND status != 'CANCELLED'",
     )
       .bind("Connected GitHub repository installation not found.", nowIso(), eventId)
       .run();
@@ -176,78 +444,153 @@ export async function processMergeGroupEvent(
       status: "BLOCKED",
       outcome: "INSUFFICIENT_EVIDENCE",
       compositionId: null,
-      checkRunId: null,
-      membershipComplete: false,
+      assessmentId: existing?.assessment_id ?? null,
+      checkRunId: existing?.check_run_id ?? null,
+      treeComplete: false,
     };
   }
 
-  const incompleteReasons: string[] = [];
+  let checkRunId = existing?.check_run_id ?? null;
 
-  // 1. Verify exact commit range via GitHub compare(base_sha...head_sha)
-  let rangeCommits: Array<{ sha: string; parents?: Array<{ sha: string }> }> = [];
-  if (!mg.base_sha || !/^[a-f0-9]{40}$/.test(mg.base_sha)) {
-    incompleteReasons.push(
-      "merge_group.base_sha is missing; cannot verify complete constituent commit membership.",
-    );
-  } else {
-    try {
-      const cmp = await githubRequest<{
-        total_commits?: number;
-        commits?: Array<{ sha: string; parents?: Array<{ sha: string }> }>;
-      }>(
-        env,
-        repo.installation_id,
-        `/repos/${repo.full_name}/compare/${mg.base_sha}...${mg.head_sha}`,
-        {},
-        fetcher,
-      );
-      if (!Array.isArray(cmp.commits) || cmp.commits.length === 0) {
-        incompleteReasons.push(
-          `GitHub compare ${mg.base_sha}...${mg.head_sha} returned no commits.`,
-        );
-      } else {
-        rangeCommits = cmp.commits;
-        if (typeof cmp.total_commits === "number" && cmp.total_commits > cmp.commits.length) {
-          incompleteReasons.push(
-            `GitHub compare was truncated (${cmp.commits.length} of ${cmp.total_commits} commits returned).`,
-          );
-        }
-      }
-    } catch {
-      incompleteReasons.push(
-        `Failed to retrieve commit comparison ${mg.base_sha}...${mg.head_sha}.`,
-      );
-    }
-  }
-
-  // 2. Enumerate associated PRs from GitHub (never trust head_ref alone)
-  let associatedPulls: Array<{ number: number; head?: { sha?: string } }> = [];
-  try {
-    const pulls = await githubRequest<Array<{ number: number; head?: { sha?: string } }>>(
+  if (!mg.base_sha || !SHA40_RE.test(mg.base_sha)) {
+    const errMsg = "merge_group.base_sha is missing or invalid; cannot compute authoritative aggregate tree diff.";
+    checkRunId = await upsertGitHubCheckRun(
       env,
       repo.installation_id,
-      `/repos/${repo.full_name}/commits/${mg.head_sha}/pulls?per_page=100`,
-      {},
+      repo.full_name,
+      checkRunId,
+      {
+        head_sha: mg.head_sha,
+        status: "completed",
+        conclusion: "action_required",
+        external_id: eventId,
+        output: { title: "Traceyard Merge Group: INSUFFICIENT_EVIDENCE", summary: errMsg },
+      },
       fetcher,
     );
-    if (!Array.isArray(pulls) || pulls.length === 0) {
-      incompleteReasons.push(
-        `GitHub returned no associated pull requests for merge_group commit ${mg.head_sha}.`,
-      );
-    } else {
-      associatedPulls = pulls;
-      if (pulls.length >= 100) {
-        incompleteReasons.push(
-          "Associated pull request enumeration reached 100 items and may be incomplete.",
-        );
-      }
-    }
-  } catch {
-    incompleteReasons.push(
-      `Failed to enumerate associated pull requests for ${mg.head_sha}.`,
-    );
+    await env.DB.prepare(
+      "UPDATE merge_group_events SET status='BLOCKED', outcome='INSUFFICIENT_EVIDENCE', check_run_id=?, error_message=?, updated_at=? WHERE event_id=? AND status != 'CANCELLED'",
+    )
+      .bind(checkRunId, errMsg, nowIso(), eventId)
+      .run();
+    return {
+      eventId,
+      status: "BLOCKED",
+      outcome: "INSUFFICIENT_EVIDENCE",
+      compositionId: null,
+      assessmentId: existing?.assessment_id ?? null,
+      checkRunId,
+      treeComplete: false,
+    };
   }
 
+  // 1. Obtain installation token & compute authoritative aggregate Git-tree diff
+  let token: string;
+  try {
+    token = await installationAccessToken(env, repo.installation_id, fetcher);
+  } catch {
+    const errMsg = "Failed to acquire GitHub installation token for aggregate tree diff.";
+    await env.DB.prepare(
+      "UPDATE merge_group_events SET status='BLOCKED', outcome='INSUFFICIENT_EVIDENCE', error_message=?, updated_at=? WHERE event_id=? AND status != 'CANCELLED'",
+    )
+      .bind(errMsg, nowIso(), eventId)
+      .run();
+    return {
+      eventId,
+      status: "BLOCKED",
+      outcome: "INSUFFICIENT_EVIDENCE",
+      compositionId: null,
+      assessmentId: existing?.assessment_id ?? null,
+      checkRunId,
+      treeComplete: false,
+    };
+  }
+
+  const treeDiff = await fetchAggregateTreeDiff(
+    fetcher,
+    repo.full_name,
+    mg.base_sha,
+    mg.head_sha,
+    { token },
+  );
+
+  if (!treeDiff.complete) {
+    checkRunId = await upsertGitHubCheckRun(
+      env,
+      repo.installation_id,
+      repo.full_name,
+      checkRunId,
+      {
+        head_sha: mg.head_sha,
+        status: "completed",
+        conclusion: "action_required",
+        external_id: eventId,
+        output: {
+          title: "Traceyard Merge Group: INSUFFICIENT_EVIDENCE",
+          summary: `Aggregate tree enumeration incomplete (${treeDiff.errorCode}): ${treeDiff.errorMessage}`,
+        },
+      },
+      fetcher,
+    );
+    await env.DB.prepare(
+      `UPDATE merge_group_events
+       SET status='BLOCKED', outcome='INSUFFICIENT_EVIDENCE', tree_complete=0, check_run_id=?, error_message=?, updated_at=?
+       WHERE event_id=? AND status != 'CANCELLED'`,
+    )
+      .bind(checkRunId, treeDiff.errorMessage, nowIso(), eventId)
+      .run();
+    return {
+      eventId,
+      status: "BLOCKED",
+      outcome: "INSUFFICIENT_EVIDENCE",
+      compositionId: null,
+      assessmentId: existing?.assessment_id ?? null,
+      checkRunId,
+      treeComplete: false,
+    };
+  }
+
+  const persistedManifest: AuthoritativeAggregateDiffManifest = {
+    baseSha: treeDiff.baseSha,
+    headSha: treeDiff.headSha,
+    baseTreeSha: treeDiff.baseTreeSha,
+    headTreeSha: treeDiff.headTreeSha,
+    diffFingerprint: treeDiff.diffFingerprint,
+    changedPaths: treeDiff.changedPaths,
+  };
+
+  // Optional PR attribution metadata (never blocks or gates aggregate assurance)
+  const prAttribution = await fetchOptionalPrAttribution(
+    env,
+    repo.installation_id,
+    repo.full_name,
+    mg.head_sha,
+    fetcher,
+  );
+
+  await env.DB.prepare(
+    `UPDATE merge_group_events
+     SET base_tree_sha=?, head_tree_sha=?, diff_fingerprint=?, aggregate_diff_json=?, tree_complete=1,
+         pr_attribution_json=?, constituent_prs_json=?, updated_at=?
+     WHERE event_id=? AND status != 'CANCELLED'`,
+  )
+    .bind(
+      treeDiff.baseTreeSha,
+      treeDiff.headTreeSha,
+      treeDiff.diffFingerprint,
+      JSON.stringify({
+        ...persistedManifest,
+        entries: treeDiff.entries,
+        coverageLimitations: treeDiff.coverageLimitations,
+      }),
+      JSON.stringify(prAttribution),
+      JSON.stringify(prAttribution.pullNumbers),
+      nowIso(),
+      eventId,
+    )
+    .run();
+
+  // 2. Load project-scoped contracts and derive contract deltas from base/head immutable blobs
   const contracts = await listContracts(env.DB, repo.owner_user_id, undefined, repo.project_id);
   const contractsWithRaw: Array<EngineeringContractRecord & { rawSpec?: unknown }> = [];
   for (const c of contracts) {
@@ -263,158 +606,26 @@ export async function processMergeGroupEvent(
     });
   }
 
-  // 3. Fetch constituent PR metadata, commits, paginated changed files, and contract deltas.
-  const candidates: CompositionCandidate[] = [];
-  const coveredCommitShas = new Set<string>();
-  const rangeCommitSet = new Set(rangeCommits.map((c) => c.sha));
-
-  for (const assoc of associatedPulls) {
-    const prNum = assoc.number;
-    try {
-      const pr = await githubRequest<{ number: number; head: { sha: string } }>(
-        env,
-        repo.installation_id,
-        `/repos/${repo.full_name}/pulls/${prNum}`,
-        {},
-        fetcher,
-      );
-      if (assoc.head?.sha && pr.head.sha !== assoc.head.sha) {
-        incompleteReasons.push(
-          `PR #${prNum} head SHA changed (${pr.head.sha}) from associated PR SHA (${assoc.head.sha}).`,
-        );
-        continue;
-      }
-      if (rangeCommits.length > 0 && !rangeCommitSet.has(pr.head.sha)) {
-        incompleteReasons.push(
-          `PR #${prNum} head SHA (${pr.head.sha}) is not in merge-group commit range ${mg.base_sha}...${mg.head_sha}; PR advanced after merge-group creation.`,
-        );
-        continue;
-      }
-      coveredCommitShas.add(pr.head.sha);
-
-      // Fetch PR commits to prove commit-range membership coverage
-      try {
-        const prCommits = await githubRequest<Array<{ sha: string }>>(
-          env,
-          repo.installation_id,
-          `/repos/${repo.full_name}/pulls/${prNum}/commits?per_page=100`,
-          {},
-          fetcher,
-        );
-        if (!Array.isArray(prCommits)) {
-          incompleteReasons.push(`Invalid commit list response for PR #${prNum}.`);
-        } else {
-          for (const pc of prCommits) {
-            if (pc.sha) coveredCommitShas.add(pc.sha);
-          }
-          if (prCommits.length >= 100) {
-            incompleteReasons.push(`PR #${prNum} commit list reached 100 items and may be truncated.`);
-          }
-        }
-      } catch {
-        incompleteReasons.push(`Failed to retrieve commits for PR #${prNum}.`);
-      }
-
-      // Paginate changed files completely
-      const changedPaths: string[] = [];
-      const maxPages = 30;
-      let page = 1;
-      while (page <= maxPages) {
-        const pageFiles = await githubRequest<Array<{ filename: string }>>(
-          env,
-          repo.installation_id,
-          `/repos/${repo.full_name}/pulls/${prNum}/files?per_page=100&page=${page}`,
-          {},
-          fetcher,
-        );
-        if (!Array.isArray(pageFiles)) {
-          incompleteReasons.push(`Invalid file list response for PR #${prNum} page ${page}.`);
-          break;
-        }
-        for (const f of pageFiles) {
-          if (f.filename) changedPaths.push(f.filename);
-        }
-        if (pageFiles.length < 100) break;
-        if (page === maxPages) {
-          incompleteReasons.push(`Changed files for PR #${prNum} exceeded ${maxPages} pages.`);
-          break;
-        }
-        page += 1;
-      }
-
-      if (changedPaths.length === 0) {
-        incompleteReasons.push(`PR #${prNum} returned no changed files.`);
-        continue;
-      }
-
-      const contractDeltas: CompositionCandidate["contractDeltas"] = [];
-      for (const c of contractsWithRaw) {
-        if (c.sourcePath && changedPaths.includes(c.sourcePath)) {
-          try {
-            const fileData = await githubRequest<{ content: string; encoding: string }>(
-              env,
-              repo.installation_id,
-              `/repos/${repo.full_name}/contents/${c.sourcePath.split("/").map(encodeURIComponent).join("/")}?ref=${pr.head.sha}`,
-              {},
-              fetcher,
-            );
-            if (fileData.encoding !== "base64") {
-              incompleteReasons.push(
-                `Contract source ${c.sourcePath} at ${pr.head.sha} returned unsupported encoding.`,
-              );
-              continue;
-            }
-            contractDeltas.push({
-              contractId: c.contractId,
-              contractName: c.name,
-              candidateSpec: decodeBase64Json(fileData.content),
-            });
-          } catch {
-            incompleteReasons.push(
-              `Failed to retrieve or parse contract ${c.sourcePath} for PR #${prNum} at ${pr.head.sha}.`,
-            );
-          }
-        }
-      }
-
-      candidates.push({
-        changeId: `pr_${prNum}`,
-        headCommit: pr.head.sha,
-        changedPaths: [...new Set(changedPaths)],
-        contractDeltas,
-      });
-    } catch {
-      incompleteReasons.push(`Failed to retrieve constituent PR #${prNum} details.`);
-    }
-  }
-
-  if (candidates.length !== associatedPulls.length) {
-    incompleteReasons.push(
-      `Retrieved ${candidates.length} of ${associatedPulls.length} associated PRs.`,
+  const { contractDeltas, coverageLimitations: contractLimitations } =
+    await deriveContractDeltasFromTree(
+      fetcher,
+      repo.full_name,
+      token,
+      contractsWithRaw,
+      treeDiff.baseManifest,
+      treeDiff.headManifest,
+      treeDiff.entries,
     );
-  }
 
-  // 4. Verify every non-merge commit in base_sha...head_sha is accounted for by discovered PRs
-  if (rangeCommits.length > 0 && associatedPulls.length > 0) {
-    const unaccounted = rangeCommits
-      .filter((c) => {
-        const isMergeCommit = (c.parents?.length ?? 0) >= 2 || c.sha === mg.head_sha;
-        return !isMergeCommit && !coveredCommitShas.has(c.sha);
-      })
-      .map((c) => c.sha);
-    if (unaccounted.length > 0) {
-      incompleteReasons.push(
-        `Merge group contains ${unaccounted.length} unaccounted commit(s) not covered by associated PRs: ${unaccounted.slice(0, 3).join(", ")}.`,
-      );
-    }
-  }
-
+  // 3. Load mandatory project-scoped SystemSnapshot
   let snapshot;
   try {
     snapshot = await getSystemSnapshot(env.DB, repo.owner_user_id, undefined, repo.project_id);
   } catch {
     snapshot = null;
   }
+
+  const incompleteReasons: string[] = [];
   if (!snapshot) {
     incompleteReasons.push(
       "Required project system snapshot is unavailable; graph analysis cannot be skipped.",
@@ -425,128 +636,213 @@ export async function processMergeGroupEvent(
     );
   }
 
-  const membershipComplete = incompleteReasons.length === 0 && candidates.length > 0;
+  const allCoverageLimitations = [
+    ...treeDiff.coverageLimitations,
+    ...contractLimitations,
+  ];
 
-  // 5. Independently validate combined-revision ChangeRecord (never trust raw outcome column)
+  // 4. Build authoritative aggregate ChangeSet & create/reuse ChangeRecord assessment
+  let assessmentId = existing?.assessment_id ?? null;
+  const aggregateChangeSet: ChangeSet | null =
+    treeDiff.changedPaths.length > 0
+      ? {
+          changeId: `chg_mg_${mg.head_sha.slice(0, 12)}`,
+          repositoryId: repo.project_id,
+          githubRepoId: repoId,
+          baseCommit: mg.base_sha,
+          headCommit: mg.head_sha,
+          baseTreeSha: treeDiff.baseTreeSha,
+          headTreeSha: treeDiff.headTreeSha,
+          mergeGroupCommit: mg.head_sha,
+          aggregateDiffFingerprint: treeDiff.diffFingerprint,
+          isProvisionalLocal: false,
+          changedPaths: treeDiff.changedPaths,
+          source: "merge_group",
+        }
+      : null;
+
+  if (!assessmentId) {
+    // Check if an authoritative ChangeRecord already exists for this commit + fingerprint
+    const existingCr = await env.DB.prepare(
+      `SELECT assessment_id FROM change_records
+       WHERE workspace_id=? AND project_id=? AND candidate_commit=? AND aggregate_diff_fingerprint=?
+         AND superseded_by_assessment_id IS NULL
+       ORDER BY created_at DESC LIMIT 1`,
+    )
+      .bind(repo.owner_user_id, repo.project_id, mg.head_sha, treeDiff.diffFingerprint)
+      .first<{ assessment_id: string }>();
+
+    if (existingCr) {
+      assessmentId = existingCr.assessment_id;
+    } else if (snapshot && !snapshot.coverage?.truncated && aggregateChangeSet) {
+      const createdRecord = await createChangeAssessment(
+        env.DB,
+        repo.owner_user_id,
+        "merge_group_webhook",
+        {
+          snapshotId: snapshot.snapshotId,
+          projectId: repo.project_id,
+          changeSet: aggregateChangeSet,
+          aggregateBinding: {
+            baseSha: treeDiff.baseSha,
+            headSha: treeDiff.headSha,
+            baseTreeSha: treeDiff.baseTreeSha,
+            headTreeSha: treeDiff.headTreeSha,
+            diffFingerprint: treeDiff.diffFingerprint,
+          },
+          extraCoverageLimitations: allCoverageLimitations,
+        },
+      );
+      assessmentId = createdRecord.assessmentId;
+    }
+  }
+
+  if (assessmentId) {
+    await env.DB.prepare(
+      "UPDATE merge_group_events SET assessment_id=?, updated_at=? WHERE event_id=? AND status != 'CANCELLED'",
+    )
+      .bind(assessmentId, nowIso(), eventId)
+      .run();
+  }
+
+  // 5. Verify ChangeRecord & assess aggregate composition
   const combinedVerification = await verifyCombinedChangeRecord(
     env.DB,
     repo.owner_user_id,
     repo.project_id,
     mg.head_sha,
+    {
+      expectedManifest: persistedManifest,
+      ...(assessmentId ? { assessmentId } : {}),
+    },
   );
 
-  let outcome: "SATISFIED" | "VIOLATION" | "INSUFFICIENT_EVIDENCE" | "AUTHORIZED_EXCEPTION" =
-    "INSUFFICIENT_EVIDENCE";
-  let compositionId: string | null = null;
-  let summaryText =
-    incompleteReasons.length > 0
-      ? incompleteReasons.join(" ")
-      : combinedVerification.reason;
+  const assessment = compositionAssessmentSchema.parse(
+    assessComposition({
+      workspaceId: repo.owner_user_id,
+      repositoryId: repo.project_id,
+      mergeGroupCommit: mg.head_sha,
+      baseCommit: mg.base_sha,
+      baseTreeSha: treeDiff.baseTreeSha,
+      headTreeSha: treeDiff.headTreeSha,
+      aggregateDiffFingerprint: treeDiff.diffFingerprint,
+      aggregateChangeSet,
+      contractDeltas,
+      baseContracts: contractsWithRaw,
+      snapshot,
+      combinedVerified: combinedVerification.verified && incompleteReasons.length === 0,
+      incompleteCoverageReasons: incompleteReasons,
+      coverageLimitations: allCoverageLimitations,
+      createdAt: nowIso(),
+    }),
+  );
 
-  if (candidates.length > 0) {
-    const assessment = compositionAssessmentSchema.parse(
-      assessComposition({
-        workspaceId: repo.owner_user_id,
-        repositoryId: repo.project_id,
-        mergeGroupCommit: mg.head_sha,
-        baseCommit: mg.base_sha ?? null,
-        candidates,
-        baseContracts: contractsWithRaw,
-        snapshot,
-        combinedVerified: combinedVerification.verified && membershipComplete,
-        incompleteCoverageReasons: incompleteReasons,
-        createdAt: nowIso(),
-      }),
-    );
-
-    compositionId = assessment.compositionId;
-    outcome = assessment.outcome;
-    if (assessment.conflicts.length > 0) {
-      summaryText = `Detected ${assessment.conflicts.length} composition conflict(s): ${assessment.conflicts.map((c) => c.description).join(" | ")}`;
-    } else if (incompleteReasons.length > 0) {
-      summaryText = `Incomplete merge-group coverage: ${incompleteReasons.join(" ")}`;
-    } else if (outcome === "SATISFIED") {
-      summaryText = `Combined revision ${mg.head_sha} verified via ${combinedVerification.assessmentId} with zero conflicts.`;
-    } else {
-      summaryText = combinedVerification.reason;
-    }
-
-    await env.DB.prepare(
-      `INSERT INTO composition_assessments(
-        composition_id, workspace_id, repository_id, merge_group_commit, base_commit, outcome, assessment_json, created_at
-      ) VALUES(?,?,?,?,?,?,?,?)
-      ON CONFLICT(workspace_id, composition_id) DO UPDATE SET
-        outcome=excluded.outcome,
-        assessment_json=excluded.assessment_json`,
+  await env.DB.prepare(
+    `INSERT INTO composition_assessments(
+      composition_id, workspace_id, repository_id, merge_group_commit, base_commit, outcome, assessment_json, created_at
+    ) VALUES(?,?,?,?,?,?,?,?)
+    ON CONFLICT(workspace_id, composition_id) DO UPDATE SET
+      outcome=excluded.outcome,
+      assessment_json=excluded.assessment_json`,
+  )
+    .bind(
+      assessment.compositionId,
+      repo.owner_user_id,
+      repo.project_id,
+      mg.head_sha,
+      mg.base_sha,
+      assessment.outcome,
+      JSON.stringify(assessment),
+      nowIso(),
     )
-      .bind(
-        assessment.compositionId,
-        repo.owner_user_id,
-        repo.project_id,
-        mg.head_sha,
-        mg.base_sha ?? null,
-        assessment.outcome,
-        JSON.stringify(assessment),
-        nowIso(),
-      )
-      .run();
+    .run();
+
+  const canCompleteLaterWithEvidence =
+    assessment.outcome === "INSUFFICIENT_EVIDENCE" &&
+    Boolean(assessmentId) &&
+    incompleteReasons.length === 0 &&
+    allCoverageLimitations.length === 0 &&
+    assessment.coverageLimitations.length === 0;
+
+  let finalStatus: "COMPLETED" | "FAILED" | "BLOCKED" | "ASSESSING";
+  let checkStatus: "in_progress" | "completed";
+  let checkConclusion: "success" | "failure" | "action_required" | undefined;
+  let summaryText: string;
+
+  if (assessment.outcome === "VIOLATION") {
+    finalStatus = "FAILED";
+    checkStatus = "completed";
+    checkConclusion = "failure";
+    summaryText = `Detected ${assessment.conflicts.length} composition violation(s): ${assessment.conflicts.map((c) => c.description).join(" | ")}`;
+  } else if (assessment.outcome === "SATISFIED" || assessment.outcome === "AUTHORIZED_EXCEPTION") {
+    finalStatus = "COMPLETED";
+    checkStatus = "completed";
+    checkConclusion = "success";
+    summaryText = `Aggregate revision ${mg.head_sha} verified via ${combinedVerification.assessmentId} (${treeDiff.changedPaths.length} changed path(s)).`;
+  } else if (canCompleteLaterWithEvidence) {
+    finalStatus = "ASSESSING";
+    checkStatus = "in_progress";
+    summaryText = `Aggregate assessment ${assessmentId} awaiting evidence: ${combinedVerification.reason}`;
+  } else {
+    finalStatus = "BLOCKED";
+    checkStatus = "completed";
+    checkConclusion = "action_required";
+    summaryText =
+      [...incompleteReasons, ...assessment.coverageLimitations].join(" ") ||
+      combinedVerification.reason;
   }
 
-  const conclusion =
-    outcome === "SATISFIED" || outcome === "AUTHORIZED_EXCEPTION"
-      ? "success"
-      : outcome === "VIOLATION"
-        ? "failure"
-        : "action_required";
-  const finalStatus =
-    outcome === "SATISFIED" || outcome === "AUTHORIZED_EXCEPTION"
-      ? "COMPLETED"
-      : outcome === "VIOLATION"
-        ? "FAILED"
-        : "BLOCKED";
+  // Re-check CANCELLED before publishing Check Run / finalizing DB row
+  const latestState = await env.DB.prepare(
+    "SELECT status FROM merge_group_events WHERE event_id=?",
+  )
+    .bind(eventId)
+    .first<{ status: string }>();
+  if (latestState?.status === "CANCELLED") {
+    return {
+      eventId,
+      status: "CANCELLED",
+      outcome: "INSUFFICIENT_EVIDENCE",
+      compositionId: assessment.compositionId,
+      assessmentId,
+      checkRunId,
+      treeComplete: true,
+    };
+  }
 
-  let checkRunId: number | null = null;
-  try {
-    const checkRes = await githubRequest<{ id: number }>(
-      env,
-      repo.installation_id,
-      `/repos/${repo.full_name}/check-runs`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: "Traceyard Merge Group Assurance",
-          head_sha: mg.head_sha,
-          status: "completed",
-          conclusion,
-          external_id: compositionId ?? eventId,
-          output: {
-            title: `Traceyard Merge Group: ${outcome}`,
-            summary: summaryText,
-          },
-        }),
+  checkRunId = await upsertGitHubCheckRun(
+    env,
+    repo.installation_id,
+    repo.full_name,
+    checkRunId,
+    {
+      head_sha: mg.head_sha,
+      status: checkStatus,
+      ...(checkConclusion ? { conclusion: checkConclusion } : {}),
+      external_id: assessment.compositionId,
+      output: {
+        title:
+          checkStatus === "in_progress"
+            ? "Traceyard Merge Group: Assessing"
+            : `Traceyard Merge Group: ${assessment.outcome}`,
+        summary: summaryText,
       },
-      fetcher,
-    );
-    checkRunId = checkRes.id ?? null;
-  } catch {
-    // Preserve assessment state even if check-run API fails
-  }
+    },
+    fetcher,
+  );
 
   await env.DB.prepare(
     `UPDATE merge_group_events
-     SET status=?, outcome=?, composition_id=?, constituent_prs_json=?, candidates_json=?, membership_complete=?, check_run_id=?, error_message=?, updated_at=?
-     WHERE event_id=?`,
+     SET status=?, outcome=?, composition_id=?, assessment_id=?, check_run_id=?, error_message=?, updated_at=?
+     WHERE event_id=? AND status != 'CANCELLED'`,
   )
     .bind(
       finalStatus,
-      outcome,
-      compositionId,
-      JSON.stringify(associatedPulls.map((p) => p.number)),
-      candidates.length > 0 ? JSON.stringify(candidates) : null,
-      membershipComplete ? 1 : 0,
+      assessment.outcome,
+      assessment.compositionId,
+      assessmentId,
       checkRunId,
-      incompleteReasons.length > 0 ? incompleteReasons.join(" ") : null,
+      finalStatus === "BLOCKED" ? summaryText : null,
       nowIso(),
       eventId,
     )
@@ -555,9 +851,163 @@ export async function processMergeGroupEvent(
   return {
     eventId,
     status: finalStatus,
-    outcome,
-    compositionId,
+    outcome: assessment.outcome,
+    compositionId: assessment.compositionId,
+    assessmentId,
     checkRunId,
-    membershipComplete,
+    treeComplete: true,
+  };
+}
+
+/**
+ * Re-evaluate and finalize an active merge_group_events row when evidence changes
+ * for its bound aggregate ChangeRecord assessment. Never revives CANCELLED events.
+ */
+export async function finalizeMergeGroupAssessment(
+  env: Env,
+  workspaceId: string,
+  assessmentId: string,
+  fetcher: typeof fetch = fetch,
+): Promise<{
+  finalized: boolean;
+  status: string | null;
+  outcome: string | null;
+  checkRunId: number | null;
+}> {
+  const mgRow = await env.DB.prepare(
+    `SELECT m.event_id, m.repository_id, m.head_sha, m.base_sha, m.base_tree_sha, m.head_tree_sha,
+            m.diff_fingerprint, m.aggregate_diff_json, m.tree_complete, m.status, m.check_run_id,
+            m.composition_id, r.project_id, r.full_name, r.installation_id
+     FROM merge_group_events m
+     JOIN project_repositories r ON r.repository_id = m.repository_id
+     JOIN projects p ON p.id = r.project_id
+     WHERE p.owner_user_id=? AND m.assessment_id=?
+     ORDER BY m.created_at DESC LIMIT 1`,
+  )
+    .bind(workspaceId, assessmentId)
+    .first<{
+      event_id: string;
+      repository_id: number;
+      head_sha: string;
+      base_sha: string | null;
+      base_tree_sha: string | null;
+      head_tree_sha: string | null;
+      diff_fingerprint: string | null;
+      aggregate_diff_json: string | null;
+      tree_complete: number;
+      status: string;
+      check_run_id: number | null;
+      composition_id: string | null;
+      project_id: string;
+      full_name: string;
+      installation_id: number | null;
+    }>();
+
+  if (!mgRow || mgRow.status === "CANCELLED") {
+    return {
+      finalized: false,
+      status: mgRow?.status ?? null,
+      outcome: null,
+      checkRunId: mgRow?.check_run_id ?? null,
+    };
+  }
+
+  if (mgRow.tree_complete !== 1 || !mgRow.aggregate_diff_json) {
+    return {
+      finalized: false,
+      status: mgRow.status,
+      outcome: "INSUFFICIENT_EVIDENCE",
+      checkRunId: mgRow.check_run_id,
+    };
+  }
+
+  const verification = await verifyCombinedChangeRecord(
+    env.DB,
+    workspaceId,
+    mgRow.project_id,
+    mgRow.head_sha,
+    { assessmentId },
+  );
+
+  // Check if ChangeRecord has any VIOLATED obligation
+  const crRow = await env.DB.prepare(
+    "SELECT outcome FROM change_records WHERE workspace_id=? AND assessment_id=?",
+  )
+    .bind(workspaceId, assessmentId)
+    .first<{ outcome: string }>();
+
+  let nextOutcome: "SATISFIED" | "VIOLATION" | "INSUFFICIENT_EVIDENCE" | "AUTHORIZED_EXCEPTION" =
+    "INSUFFICIENT_EVIDENCE";
+  let nextStatus = "ASSESSING";
+  let checkStatus: "in_progress" | "completed" = "in_progress";
+  let checkConclusion: "success" | "failure" | "action_required" | undefined;
+  let summary = verification.reason;
+
+  if (crRow?.outcome === "VIOLATION") {
+    nextOutcome = "VIOLATION";
+    nextStatus = "FAILED";
+    checkStatus = "completed";
+    checkConclusion = "failure";
+    summary = `Aggregate assessment ${assessmentId} recorded an engineering violation.`;
+  } else if (verification.verified) {
+    nextOutcome = "SATISFIED";
+    nextStatus = "COMPLETED";
+    checkStatus = "completed";
+    checkConclusion = "success";
+    summary = `Aggregate revision ${mgRow.head_sha} verified via ${assessmentId}.`;
+  }
+
+  let checkRunId = mgRow.check_run_id;
+  if (mgRow.installation_id) {
+    // Re-check CANCELLED before calling GitHub
+    const fresh = await env.DB.prepare("SELECT status FROM merge_group_events WHERE event_id=?")
+      .bind(mgRow.event_id)
+      .first<{ status: string }>();
+    if (fresh?.status === "CANCELLED") {
+      return { finalized: false, status: "CANCELLED", outcome: "INSUFFICIENT_EVIDENCE", checkRunId };
+    }
+    checkRunId = await upsertGitHubCheckRun(
+      env,
+      mgRow.installation_id,
+      mgRow.full_name,
+      checkRunId,
+      {
+        head_sha: mgRow.head_sha,
+        status: checkStatus,
+        ...(checkConclusion ? { conclusion: checkConclusion } : {}),
+        external_id: mgRow.composition_id ?? assessmentId,
+        output: {
+          title:
+            checkStatus === "in_progress"
+              ? "Traceyard Merge Group: Assessing"
+              : `Traceyard Merge Group: ${nextOutcome}`,
+          summary,
+        },
+      },
+      fetcher,
+    );
+  }
+
+  await env.DB.prepare(
+    `UPDATE merge_group_events
+     SET status=?, outcome=?, check_run_id=?, updated_at=?
+     WHERE event_id=? AND status != 'CANCELLED'`,
+  )
+    .bind(nextStatus, nextOutcome, checkRunId, nowIso(), mgRow.event_id)
+    .run();
+
+  if (mgRow.composition_id && nextOutcome !== "INSUFFICIENT_EVIDENCE") {
+    await env.DB.prepare(
+      `UPDATE composition_assessments SET outcome=? WHERE workspace_id=? AND composition_id=?`,
+    )
+      .bind(nextOutcome, workspaceId, mgRow.composition_id)
+      .run();
+  }
+
+  return {
+    finalized: nextStatus === "COMPLETED" || nextStatus === "FAILED",
+    status: nextStatus,
+    outcome: nextOutcome,
+    checkRunId,
   };
 }

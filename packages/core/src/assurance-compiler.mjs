@@ -361,10 +361,11 @@ export function compileProofObligations({
       dependsOn: [],
       status: "INSUFFICIENT_EVIDENCE",
       evidenceRefs: [],
-      limitation:
+      limitation: (
         cov.missingMappings?.length > 0
           ? cov.missingMappings.join("; ")
-          : "No changed entities matched the system snapshot.",
+          : "No changed entities matched the system snapshot."
+      ).slice(0, 500),
     });
   }
 
@@ -552,7 +553,7 @@ export function compileProofObligations({
       dependsOn: [],
       status: "INSUFFICIENT_EVIDENCE",
       evidenceRefs: [],
-      limitation: `Unexamined surfaces: ${cov.unexaminedSurfaces.join(", ")}`,
+      limitation: `Unexamined surfaces: ${cov.unexaminedSurfaces.join(", ")}`.slice(0, 500),
     });
   }
 

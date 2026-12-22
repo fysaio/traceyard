@@ -355,14 +355,19 @@ describe("Hardening Pass 3: composition trust & completeness", () => {
     );
 
     const postedChecks: Array<{ head_sha: string; conclusion: string; summary: string }> = [];
-    type MockPr = {
-      headSha: string;
-      failPr?: boolean;
-      pages: string[][];
-      contractFail?: boolean;
-    };
-    let prs: Record<number, MockPr> = {};
-    let commitPullsOverride: Array<{ number: number }> | null = null;
+    const baseSha = "0".repeat(40);
+    const baseTreeSha = "a".repeat(40);
+    const baseBlobSha = "b".repeat(40);
+    const treeByHeadSha: Record<
+      string,
+      {
+        headTreeSha: string;
+        truncated?: boolean;
+        failTree?: boolean;
+        entries: Array<{ path: string; mode: string; type: string; sha: string }>;
+      }
+    > = {};
+    const blobsBySha: Record<string, unknown> = { [baseBlobSha]: baseSpec };
 
     const mockFetch: typeof fetch = async (input, init) => {
       const url =
@@ -373,65 +378,64 @@ describe("Hardening Pass 3: composition trust & completeness", () => {
           { status: 201 },
         );
       }
-      if (url.endsWith("/check-runs") && init?.method === "POST") {
+      if (url.includes("/check-runs") && (init?.method === "POST" || init?.method === "PATCH")) {
         const body = JSON.parse(String(init.body)) as {
           head_sha: string;
-          conclusion: string;
+          status?: string;
+          conclusion?: string;
           output: { summary: string };
         };
         postedChecks.push({
           head_sha: body.head_sha,
-          conclusion: body.conclusion,
+          conclusion: body.conclusion ?? body.status ?? "unknown",
           summary: body.output.summary,
         });
         return new Response(JSON.stringify({ id: postedChecks.length }), { status: 201 });
       }
-      if (url.includes("/compare/")) {
-        const commits = (commitPullsOverride ?? Object.keys(prs).map((n) => ({ number: Number(n) })))
-          .map((p) => prs[p.number]?.headSha)
-          .filter(Boolean)
-          .map((sha) => ({ sha, parents: [{ sha: "0".repeat(40) }] }));
+      if (url.includes("/commits/") && url.includes("/pulls")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      const gitCommitMatch = /\/git\/commits\/([a-f0-9]{40})$/.exec(url);
+      if (gitCommitMatch) {
+        const sha = gitCommitMatch[1]!;
+        if (sha === baseSha) {
+          return new Response(JSON.stringify({ sha: baseSha, tree: { sha: baseTreeSha } }), {
+            status: 200,
+          });
+        }
+        const t = treeByHeadSha[sha];
+        if (!t) return new Response("Not found", { status: 404 });
+        return new Response(JSON.stringify({ sha, tree: { sha: t.headTreeSha } }), { status: 200 });
+      }
+      const gitTreeMatch = /\/git\/trees\/([a-f0-9]{40})(?:\?recursive=1)?$/.exec(url);
+      if (gitTreeMatch) {
+        const tSha = gitTreeMatch[1]!;
+        if (tSha === baseTreeSha) {
+          return new Response(
+            JSON.stringify({
+              sha: baseTreeSha,
+              truncated: false,
+              tree: [{ path: "openapi.json", mode: "100644", type: "blob", sha: baseBlobSha }],
+            }),
+            { status: 200 },
+          );
+        }
+        const found = Object.values(treeByHeadSha).find((x) => x.headTreeSha === tSha);
+        if (!found || found.failTree) return new Response("Not found", { status: 404 });
         return new Response(
-          JSON.stringify({ total_commits: commits.length, commits }),
+          JSON.stringify({ sha: tSha, truncated: Boolean(found.truncated), tree: found.entries }),
           { status: 200 },
         );
       }
-      if (url.includes("/commits/") && url.includes("/pulls")) {
-        const list = commitPullsOverride ?? Object.entries(prs).map(([num, p]) => ({
-          number: Number(num),
-          head: { sha: p.headSha },
-        }));
-        return new Response(JSON.stringify(list), { status: 200 });
-      }
-      const prCommitsMatch = /\/pulls\/(\d+)\/commits/.exec(url);
-      if (prCommitsMatch) {
-        const p = prs[Number(prCommitsMatch[1])];
-        if (!p) return new Response("Not found", { status: 404 });
-        return new Response(JSON.stringify([{ sha: p.headSha }]), { status: 200 });
-      }
-      const prMatch = /\/pulls\/(\d+)$/.exec(url);
-      if (prMatch) {
-        const p = prs[Number(prMatch[1])];
-        if (!p || p.failPr) return new Response("Server error", { status: 500 });
-        return new Response(JSON.stringify({ number: Number(prMatch[1]), head: { sha: p.headSha } }), {
-          status: 200,
-        });
-      }
-      const filesMatch = /\/pulls\/(\d+)\/files\?per_page=100&page=(\d+)/.exec(url);
-      if (filesMatch) {
-        const p = prs[Number(filesMatch[1])];
-        const pageIdx = Number(filesMatch[2]) - 1;
-        if (!p) return new Response("Not found", { status: 404 });
-        const list = p.pages[pageIdx] ?? [];
-        return new Response(JSON.stringify(list.map((filename) => ({ filename }))), { status: 200 });
-      }
-      if (url.includes("/contents/")) {
-        const p = Object.values(prs).find((x) => url.includes(`ref=${x.headSha}`));
-        if (!p || p.contractFail) return new Response("Not found", { status: 404 });
+      const gitBlobMatch = /\/git\/blobs\/([a-f0-9]{40})$/.exec(url);
+      if (gitBlobMatch) {
+        const bSha = gitBlobMatch[1]!;
+        if (!(bSha in blobsBySha)) return new Response("Not found", { status: 404 });
         return new Response(
           JSON.stringify({
+            sha: bSha,
             encoding: "base64",
-            content: btoa(JSON.stringify(baseSpec)),
+            content: btoa(JSON.stringify(blobsBySha[bSha])),
           }),
           { status: 200 },
         );
@@ -439,21 +443,15 @@ describe("Hardening Pass 3: composition trust & completeness", () => {
       return new Response("Not found", { status: 404 });
     };
 
-    // 1. One constituent PR fails retrieval while another succeeds -> INSUFFICIENT_EVIDENCE / BLOCKED / action_required
+    // 1. Missing/inaccessible tree object -> INSUFFICIENT_EVIDENCE / BLOCKED / action_required
     const shaPartial = "1".repeat(40);
-    prs = {
-      1: { headSha: "a".repeat(40), pages: [["src/ok.ts"]] },
-      2: { headSha: "b".repeat(40), failPr: true, pages: [["src/fail.ts"]] },
-    };
+    treeByHeadSha[shaPartial] = { headTreeSha: "e1".repeat(20), failTree: true, entries: [] };
     const resPartial = await processMergeGroupEvent(
       ghEnv,
       {
         action: "checks_requested",
         repository: { id: repoNumericId },
-        merge_group: {
-          head_sha: shaPartial,
-          base_sha: "0".repeat(40),
-        },
+        merge_group: { head_sha: shaPartial, base_sha: baseSha },
       },
       mockFetch,
     );
@@ -461,43 +459,44 @@ describe("Hardening Pass 3: composition trust & completeness", () => {
     expect(resPartial.status).toBe("BLOCKED");
     expect(postedChecks.at(-1)?.conclusion).toBe("action_required");
 
-    // 2. PR head SHA changed after associated-PR enumeration -> INSUFFICIENT_EVIDENCE / BLOCKED / action_required
+    // 2. Truncated tree without fallback -> INSUFFICIENT_EVIDENCE / BLOCKED / action_required
     const shaMoved = "2".repeat(40);
-    commitPullsOverride = [{ number: 1, head: { sha: "a".repeat(40) } } as { number: number }];
-    prs = {
-      1: { headSha: "f".repeat(40), pages: [["src/ok.ts"]] },
+    treeByHeadSha[shaMoved] = {
+      headTreeSha: "e2".repeat(20),
+      truncated: true,
+      entries: [{ path: "openapi.json", mode: "100644", type: "blob", sha: baseBlobSha }],
     };
     const resMoved = await processMergeGroupEvent(
       ghEnv,
       {
         action: "checks_requested",
         repository: { id: repoNumericId },
-        merge_group: {
-          head_sha: shaMoved,
-          base_sha: "0".repeat(40),
-        },
+        merge_group: { head_sha: shaMoved, base_sha: baseSha },
       },
       mockFetch,
     );
-    commitPullsOverride = null;
     expect(resMoved.outcome).toBe("INSUFFICIENT_EVIDENCE");
     expect(resMoved.status).toBe("BLOCKED");
     expect(postedChecks.at(-1)?.conclusion).toBe("action_required");
-    expect(postedChecks.at(-1)?.summary).toMatch(/head SHA changed/);
 
-    // 3. More than one page of changed files (100 on page 1, 5 on page 2) -> all 105 files retrieved
+    // 3. More than 100 changed files in aggregate tree -> all 105 files retrieved
     const shaPaged = "3".repeat(40);
-    const page1 = Array.from({ length: 100 }, (_, i) => `src/f${i}.ts`);
-    const page2 = ["src/f100.ts", "src/f101.ts", "src/f102.ts", "src/f103.ts", "src/f104.ts"];
-    prs = {
-      3: { headSha: "c".repeat(40), pages: [page1, page2] },
+    const entries105 = Array.from({ length: 105 }, (_, i) => ({
+      path: `src/f${i}.ts`,
+      mode: "100644",
+      type: "blob",
+      sha: "f".repeat(40),
+    }));
+    treeByHeadSha[shaPaged] = {
+      headTreeSha: "e3".repeat(20),
+      entries: [{ path: "openapi.json", mode: "100644", type: "blob", sha: baseBlobSha }, ...entries105],
     };
     await processMergeGroupEvent(
       ghEnv,
       {
         action: "checks_requested",
         repository: { id: repoNumericId },
-        merge_group: { head_sha: shaPaged, base_sha: "0".repeat(40) },
+        merge_group: { head_sha: shaPaged, base_sha: baseSha },
       },
       mockFetch,
     );
@@ -507,21 +506,22 @@ describe("Hardening Pass 3: composition trust & completeness", () => {
       .bind(user.userId, shaPaged)
       .first<{ assessment_json: string }>();
     const compData = JSON.parse(compRow!.assessment_json) as {
-      candidates: Array<{ changedPaths: string[] }>;
+      aggregateChangeSet?: { changedPaths: string[] };
     };
-    expect(compData.candidates[0]?.changedPaths).toHaveLength(105);
+    expect(compData.aggregateChangeSet?.changedPaths).toHaveLength(105);
 
-    // 4. Contract source retrieval failure -> INSUFFICIENT_EVIDENCE / BLOCKED
+    // 4. Contract blob retrieval failure -> INSUFFICIENT_EVIDENCE / BLOCKED
     const shaContractFail = "4".repeat(40);
-    prs = {
-      4: { headSha: "d".repeat(40), pages: [["openapi.json"]], contractFail: true },
+    treeByHeadSha[shaContractFail] = {
+      headTreeSha: "e4".repeat(20),
+      entries: [{ path: "openapi.json", mode: "100644", type: "blob", sha: "9".repeat(40) }],
     };
     const resContractFail = await processMergeGroupEvent(
       ghEnv,
       {
         action: "checks_requested",
         repository: { id: repoNumericId },
-        merge_group: { head_sha: shaContractFail, base_sha: "0".repeat(40) },
+        merge_group: { head_sha: shaContractFail, base_sha: baseSha },
       },
       mockFetch,
     );
@@ -529,29 +529,7 @@ describe("Hardening Pass 3: composition trust & completeness", () => {
     expect(resContractFail.status).toBe("BLOCKED");
     expect(postedChecks.at(-1)?.conclusion).toBe("action_required");
 
-    // 5. Incomplete constituent PR enumeration (100 PRs returned) -> INSUFFICIENT_EVIDENCE / BLOCKED
-    const shaEnumCap = "5".repeat(40);
-    commitPullsOverride = Array.from({ length: 100 }, (_, i) => ({ number: 1000 + i }));
-    prs = Object.fromEntries(
-      commitPullsOverride.map((p) => [
-        p.number,
-        { headSha: "e".repeat(40), pages: [[`src/enum-${p.number}.ts`]] },
-      ]),
-    );
-    const resEnumCap = await processMergeGroupEvent(
-      ghEnv,
-      {
-        action: "checks_requested",
-        repository: { id: repoNumericId },
-        merge_group: { head_sha: shaEnumCap, base_sha: "0".repeat(40) },
-      },
-      mockFetch,
-    );
-    expect(resEnumCap.outcome).toBe("INSUFFICIENT_EVIDENCE");
-    expect(resEnumCap.status).toBe("BLOCKED");
-    expect(postedChecks.at(-1)?.conclusion).toBe("action_required");
-
-    // 6. Conflict-free composition with incomplete input coverage -> never SATISFIED
+    // 5. Conflict-free composition with incomplete input coverage -> never SATISFIED
     const incompleteComp = assessComposition({
       workspaceId: user.userId,
       repositoryId: user.projectA,

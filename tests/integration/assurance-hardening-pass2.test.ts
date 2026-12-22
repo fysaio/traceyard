@@ -354,8 +354,24 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
     );
 
     const postedChecks: Array<{ head_sha: string; conclusion: string }> = [];
-    let prFilesByNumber: Record<number, { headSha: string; files: string[]; spec?: unknown }> = {};
-    let associatedPullNumbers: number[] = [];
+
+    const baseSha = "0".repeat(40);
+    const baseTreeSha = "a".repeat(40);
+    const baseBlobSha = "b".repeat(40);
+    const compatBlobSha = "c".repeat(40);
+    const breakingBlobSha = "d".repeat(40);
+    const treeByHeadSha: Record<
+      string,
+      {
+        headTreeSha: string;
+        failTree?: boolean;
+        entries: Array<{ path: string; mode: string; type: string; sha: string }>;
+      }
+    > = {};
+    const blobsBySha: Record<string, unknown> = {
+      [baseBlobSha]: baseSpec,
+      [compatBlobSha]: baseSpec,
+    };
 
     const mockGitHubFetch: typeof fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -365,68 +381,62 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
           { status: 201 },
         );
       }
-      if (url.endsWith("/check-runs") && init?.method === "POST") {
-        const body = JSON.parse(String(init.body)) as { head_sha: string; conclusion: string };
-        postedChecks.push({ head_sha: body.head_sha, conclusion: body.conclusion });
+      if (url.includes("/check-runs") && (init?.method === "POST" || init?.method === "PATCH")) {
+        const body = JSON.parse(String(init.body)) as {
+          head_sha: string;
+          status?: string;
+          conclusion?: string;
+        };
+        postedChecks.push({ head_sha: body.head_sha, conclusion: body.conclusion ?? body.status ?? "unknown" });
         return new Response(JSON.stringify({ id: postedChecks.length }), { status: 201 });
       }
-      if (url.includes("/compare/")) {
-        const commits = associatedPullNumbers
-          .map((n) => prFilesByNumber[n]?.headSha)
-          .filter(Boolean)
-          .map((sha) => ({ sha, parents: [{ sha: "0".repeat(40) }] }));
-        return new Response(
-          JSON.stringify({ total_commits: commits.length, commits }),
-          { status: 200 },
-        );
-      }
       if (url.includes("/commits/") && url.includes("/pulls")) {
-        return new Response(
-          JSON.stringify(
-            associatedPullNumbers.map((number) => ({
-              number,
-              head: { sha: prFilesByNumber[number]?.headSha },
-            })),
-          ),
-          { status: 200 },
-        );
+        return new Response(JSON.stringify([]), { status: 200 });
       }
-      const prCommitsMatch = /\/pulls\/(\d+)\/commits/.exec(url);
-      if (prCommitsMatch) {
-        const num = Number(prCommitsMatch[1]);
-        const entry = prFilesByNumber[num];
-        if (!entry) return new Response("Not found", { status: 404 });
-        return new Response(JSON.stringify([{ sha: entry.headSha }]), { status: 200 });
+      const gitCommitMatch = /\/git\/commits\/([a-f0-9]{40})$/.exec(url);
+      if (gitCommitMatch) {
+        const sha = gitCommitMatch[1]!;
+        if (sha === baseSha) {
+          return new Response(JSON.stringify({ sha: baseSha, tree: { sha: baseTreeSha } }), {
+            status: 200,
+          });
+        }
+        const t = treeByHeadSha[sha];
+        if (!t) return new Response("Not found", { status: 404 });
+        return new Response(JSON.stringify({ sha, tree: { sha: t.headTreeSha } }), { status: 200 });
       }
-      const prMatch = /\/pulls\/(\d+)$/.exec(url);
-      if (prMatch) {
-        const num = Number(prMatch[1]);
-        const entry = prFilesByNumber[num];
-        if (!entry) return new Response("Not found", { status: 404 });
-        return new Response(JSON.stringify({ number: num, head: { sha: entry.headSha } }), {
-          status: 200,
-        });
-      }
-      const filesMatch = /\/pulls\/(\d+)\/files(?:\?|$)/.exec(url);
-      if (filesMatch) {
-        const num = Number(filesMatch[1]);
-        const entry = prFilesByNumber[num];
-        if (!entry) return new Response("Not found", { status: 404 });
-        return new Response(JSON.stringify(entry.files.map((filename) => ({ filename }))), {
-          status: 200,
-        });
-      }
-      const contentsMatch = /\/contents\/([^?]+)\?ref=([a-f0-9]{40})/.exec(url);
-      if (contentsMatch) {
-        const ref = contentsMatch[2]!;
-        const found = Object.values(prFilesByNumber).find((p) => p.headSha === ref);
-        if (found?.spec) {
+      const gitTreeMatch = /\/git\/trees\/([a-f0-9]{40})(?:\?recursive=1)?$/.exec(url);
+      if (gitTreeMatch) {
+        const tSha = gitTreeMatch[1]!;
+        if (tSha === baseTreeSha) {
           return new Response(
-            JSON.stringify({ encoding: "base64", content: encodeBase64Json(found.spec) }),
+            JSON.stringify({
+              sha: baseTreeSha,
+              truncated: false,
+              tree: [{ path: "openapi.json", mode: "100644", type: "blob", sha: baseBlobSha }],
+            }),
             { status: 200 },
           );
         }
-        return new Response("Not found", { status: 404 });
+        const found = Object.values(treeByHeadSha).find((x) => x.headTreeSha === tSha);
+        if (!found || found.failTree) return new Response("Not found", { status: 404 });
+        return new Response(
+          JSON.stringify({ sha: tSha, truncated: false, tree: found.entries }),
+          { status: 200 },
+        );
+      }
+      const gitBlobMatch = /\/git\/blobs\/([a-f0-9]{40})$/.exec(url);
+      if (gitBlobMatch) {
+        const bSha = gitBlobMatch[1]!;
+        if (!(bSha in blobsBySha)) return new Response("Not found", { status: 404 });
+        return new Response(
+          JSON.stringify({
+            sha: bSha,
+            encoding: "base64",
+            content: encodeBase64Json(blobsBySha[bSha]),
+          }),
+          { status: 200 },
+        );
       }
       return new Response(JSON.stringify([]), { status: 200 });
     };
@@ -455,14 +465,14 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
         "\n-----END PRIVATE KEY-----",
     };
 
-    // Case 1: Missing constituent PR info -> INSUFFICIENT_EVIDENCE / BLOCKED / action_required
+    // Case 1: Missing/inaccessible tree object -> INSUFFICIENT_EVIDENCE / BLOCKED / action_required
     const shaMissing = "1".repeat(40);
     const resMissing = await processMergeGroupEvent(
       ghEnv,
       {
         action: "checks_requested",
         repository: { id: repoNumericId },
-        merge_group: { head_sha: shaMissing, base_sha: "0".repeat(40) },
+        merge_group: { head_sha: shaMissing, base_sha: baseSha },
       },
       mockGitHubFetch,
     );
@@ -470,12 +480,11 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
     expect(resMissing.status).toBe("BLOCKED");
     expect(postedChecks.at(-1)).toEqual({ head_sha: shaMissing, conclusion: "action_required" });
 
-    // Case 2: Compatible PRs WITHOUT combined-revision evidence -> INSUFFICIENT_EVIDENCE / BLOCKED
+    // Case 2: Valid aggregate tree WITHOUT evidence yet -> ASSESSING / in_progress (pending evidence)
     const shaUnverified = "2".repeat(40);
-    associatedPullNumbers = [10, 11];
-    prFilesByNumber = {
-      10: { headSha: "a".repeat(40), files: ["src/a.ts"] },
-      11: { headSha: "b".repeat(40), files: ["src/b.ts"] },
+    treeByHeadSha[shaUnverified] = {
+      headTreeSha: "e2".repeat(20),
+      entries: [{ path: "openapi.json", mode: "100644", type: "blob", sha: compatBlobSha }],
     };
     const resUnverified = await processMergeGroupEvent(
       ghEnv,
@@ -484,27 +493,54 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
         repository: { id: repoNumericId },
         merge_group: {
           head_sha: shaUnverified,
-          base_sha: "0".repeat(40),
+          base_sha: baseSha,
         },
       },
       mockGitHubFetch,
     );
     expect(resUnverified.outcome).toBe("INSUFFICIENT_EVIDENCE");
-    expect(resUnverified.status).toBe("BLOCKED");
-    expect(postedChecks.at(-1)).toEqual({ head_sha: shaUnverified, conclusion: "action_required" });
+    expect(resUnverified.status).toBe("ASSESSING");
+    expect(postedChecks.at(-1)).toEqual({ head_sha: shaUnverified, conclusion: "in_progress" });
 
     // Case 3: Compatible combined change WITH real verified ChangeRecord -> COMPLETED / success
     const shaCompatible = "3".repeat(40);
+    const compatHeadTreeSha = "e3".repeat(20);
+    treeByHeadSha[shaCompatible] = {
+      headTreeSha: compatHeadTreeSha,
+      entries: [{ path: "openapi.json", mode: "100644", type: "blob", sha: compatBlobSha }],
+    };
+    const { fetchAggregateTreeDiff } = await import(
+      "../../worker/services/git-tree-diff-service"
+    );
+    const compatDiff = await fetchAggregateTreeDiff(
+      mockGitHubFetch,
+      "hp2-9973/mono",
+      baseSha,
+      shaCompatible,
+      { token: "ghs_test" },
+    );
+    if (!compatDiff.complete) throw new Error(compatDiff.errorMessage);
     const compatAsmt = await createChangeAssessment(env.DB, user.userId, "maintainer", {
       snapshotId: snap.snapshotId,
       projectId: user.projectA,
       changeSet: {
         changeId: "chg_mg_compat",
         repositoryId: user.projectA,
+        baseCommit: baseSha,
         headCommit: shaCompatible,
+        baseTreeSha,
+        headTreeSha: compatHeadTreeSha,
+        aggregateDiffFingerprint: compatDiff.diffFingerprint,
         changedPaths: ["openapi.json"],
         isProvisionalLocal: false,
         source: "merge_group",
+      },
+      aggregateBinding: {
+        baseSha,
+        headSha: shaCompatible,
+        baseTreeSha,
+        headTreeSha: compatHeadTreeSha,
+        diffFingerprint: compatDiff.diffFingerprint,
       },
       policyOverride: { requireApprovedContractsOnly: false },
     });
@@ -534,7 +570,7 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
         repository: { id: repoNumericId },
         merge_group: {
           head_sha: shaCompatible,
-          base_sha: "0".repeat(40),
+          base_sha: baseSha,
         },
       },
       mockGitHubFetch,
@@ -543,18 +579,15 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
     expect(resCompat.status).toBe("COMPLETED");
     expect(postedChecks.at(-1)).toEqual({ head_sha: shaCompatible, conclusion: "success" });
 
-    // Case 4: Two individually valid PRs that conflict together (overlapping contract modification) -> VIOLATION / FAILED / failure
+    // Case 4: Incompatible contract in aggregate tree -> VIOLATION / FAILED / failure
     const shaConflict = "4".repeat(40);
-    const specP1 = structuredClone(baseSpec);
-    (specP1.paths["/items"].get.responses["200"].content["application/json"].schema
-      .properties as Record<string, unknown>).tag = { type: "string" };
-    const specP2 = structuredClone(baseSpec);
-    (specP2.paths["/items"].get.responses["200"].content["application/json"].schema
-      .properties as Record<string, unknown>).tag = { type: "number" };
-    associatedPullNumbers = [20, 21];
-    prFilesByNumber = {
-      20: { headSha: "c".repeat(40), files: ["openapi.json"], spec: specP1 },
-      21: { headSha: "d".repeat(40), files: ["openapi.json"], spec: specP2 },
+    const breakingSpec = structuredClone(baseSpec);
+    delete (breakingSpec.paths["/items"].get.responses["200"].content["application/json"].schema
+      .properties as Record<string, unknown>).id;
+    blobsBySha[breakingBlobSha] = breakingSpec;
+    treeByHeadSha[shaConflict] = {
+      headTreeSha: "e4".repeat(20),
+      entries: [{ path: "openapi.json", mode: "100644", type: "blob", sha: breakingBlobSha }],
     };
     const resConflict = await processMergeGroupEvent(
       ghEnv,
@@ -563,7 +596,7 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
         repository: { id: repoNumericId },
         merge_group: {
           head_sha: shaConflict,
-          base_sha: "0".repeat(40),
+          base_sha: baseSha,
         },
       },
       mockGitHubFetch,

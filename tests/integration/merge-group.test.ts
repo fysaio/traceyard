@@ -58,7 +58,7 @@ describe("composition API and merge_group webhook", () => {
     const compBody = (await compRes.json()) as {
       data: { compositionId: string; outcome: string; individualEvidenceReused: boolean };
     };
-    expect(compBody.data.outcome).toBe("VIOLATION");
+    expect(compBody.data.outcome).toBe("INSUFFICIENT_EVIDENCE");
     expect(compBody.data.individualEvidenceReused).toBe(false);
 
     const payload = JSON.stringify({

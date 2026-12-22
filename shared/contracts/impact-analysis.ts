@@ -19,11 +19,14 @@ export const changeSetSchema = z
     githubRepoId: z.number().int().positive().nullable().optional(),
     baseCommit: commitSha.nullable().optional(),
     headCommit: commitSha.nullable().optional(),
+    baseTreeSha: commitSha.nullable().optional(),
+    headTreeSha: commitSha.nullable().optional(),
     mergeBaseCommit: commitSha.nullable().optional(),
     mergeGroupCommit: commitSha.nullable().optional(),
+    aggregateDiffFingerprint: digest.nullable().optional(),
     worktreeFingerprint: digest.nullable().optional(),
     isProvisionalLocal: z.boolean().default(false),
-    changedPaths: z.array(repositoryPathSchema).min(1).max(2000),
+    changedPaths: z.array(repositoryPathSchema).min(1).max(25000),
     source: z
       .enum(["git_diff", "github_pr", "merge_group", "local_worktree", "manual"])
       .default("git_diff"),

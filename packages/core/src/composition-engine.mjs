@@ -5,178 +5,224 @@ import { analyzeCrossSystemImpact } from "./impact-engine.mjs";
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
-function formatChangeIds(ids) {
-  const sorted = [...ids].sort(compare);
-  if (sorted.length <= 5) return sorted.join(", ");
-  return `${sorted.slice(0, 5).join(", ")} (+${sorted.length - 5} more)`;
-}
-
 function conflictIdFor(kind, involvedChangeIds, key) {
   return `conf_${sha256(canonicalJson({ kind, involvedChangeIds: [...involvedChangeIds].sort(compare), key })).slice(0, 24)}`;
 }
 
+const MIGRATION_PATH_RE = /(?:^|\/)migrations?\/|\.migration\.sql$|schema\.(?:sql|prisma)$/i;
+
 /**
- * Assess a combined set of candidate changes (e.g., a GitHub merge_group) for
- * composition incompatibilities. Never reuses individual PR evidence as proof of
- * combined correctness.
+ * Assess an aggregate ChangeSet (e.g., from a GitHub merge_group) for contract
+ * compatibility, cross-system consumer impact, and coverage completeness.
+ * Never reuses individual PR evidence as proof of combined correctness.
  */
 export function assessComposition({
   workspaceId,
   repositoryId,
   mergeGroupCommit,
   baseCommit = null,
-  candidates,
+  baseTreeSha = null,
+  headTreeSha = null,
+  aggregateDiffFingerprint = null,
+  aggregateChangeSet = null,
+  contractDeltas = [],
+  candidates = [],
   baseContracts = [],
   snapshot = null,
   combinedVerified = false,
   incompleteCoverageReasons = [],
+  coverageLimitations = [],
   createdAt = new Date().toISOString(),
 }) {
-  if (!Array.isArray(candidates) || candidates.length === 0) {
-    throw new TypeError("At least one candidate change is required for composition assessment.");
+  const hasCandidates = Array.isArray(candidates) && candidates.length > 0;
+  const allIncompleteReasons = [...(incompleteCoverageReasons ?? [])];
+  const allCoverageLimitations = [...(coverageLimitations ?? [])];
+
+  if (!aggregateChangeSet && !hasCandidates && allIncompleteReasons.length === 0) {
+    throw new TypeError(
+      "An aggregateChangeSet or at least one candidate change is required for composition assessment.",
+    );
   }
+
+  const synthesizedPaths = [
+    ...new Set((candidates ?? []).flatMap((c) => c.changedPaths ?? [])),
+  ].sort(compare);
+
+  const effectiveChangeSet = aggregateChangeSet ?? {
+    changeId: `chg_mg_${mergeGroupCommit.slice(0, 12)}`,
+    repositoryId,
+    baseCommit,
+    headCommit: mergeGroupCommit,
+    baseTreeSha,
+    headTreeSha,
+    mergeGroupCommit,
+    aggregateDiffFingerprint,
+    isProvisionalLocal: false,
+    changedPaths: synthesizedPaths,
+    source: "merge_group",
+  };
 
   const conflicts = [];
   const contractById = new Map(baseContracts.map((c) => [c.contractId, c]));
+  const involvedIds = [effectiveChangeSet.changeId];
 
-  // 1. Overlapping file / migration modifications
-  const candidatesByPath = new Map();
-  const migrationCandidates = [];
-  for (const cand of candidates) {
-    let touchesMigration = false;
-    for (const path of cand.changedPaths) {
-      if (!candidatesByPath.has(path)) candidatesByPath.set(path, []);
-      candidatesByPath.get(path).push(cand.changeId);
-      if (/(?:^|\/)migrations?\/|\.migration\.sql$|schema\.(?:sql|prisma)$/i.test(path)) {
-        touchesMigration = true;
+  // 1. Legacy candidate-mode conflicting contract delta check (when no aggregate contractDeltas provided)
+  const effectiveDeltas = [...(contractDeltas ?? [])];
+  if (effectiveDeltas.length === 0 && hasCandidates) {
+    const deltasByContract = new Map();
+    for (const cand of candidates) {
+      for (const delta of cand.contractDeltas ?? []) {
+        if (!deltasByContract.has(delta.contractId)) deltasByContract.set(delta.contractId, []);
+        deltasByContract.get(delta.contractId).push({ changeId: cand.changeId, delta });
       }
     }
-    if (touchesMigration) migrationCandidates.push(cand);
-  }
-
-  for (const [path, ids] of candidatesByPath.entries()) {
-    if (ids.length > 1) {
-      conflicts.push({
-        conflictId: conflictIdFor("overlapping_migration_or_shared_surface", ids, path),
-        kind: "overlapping_migration_or_shared_surface",
-        severity: "breaking",
-        description: `Multiple candidate changes (${formatChangeIds(ids)}) modify "${path}".`.slice(0, 500),
-        involvedChangeIds: [...ids].sort(compare),
-        contractId: null,
-        affectedPaths: [path],
-      });
-    }
-  }
-
-  if (migrationCandidates.length > 1) {
-    const ids = migrationCandidates.map((c) => c.changeId).sort(compare);
-    const paths = [...new Set(migrationCandidates.flatMap((c) => c.changedPaths))].sort(compare);
-    conflicts.push({
-      conflictId: conflictIdFor("overlapping_migration_or_shared_surface", ids, "migrations"),
-      kind: "overlapping_migration_or_shared_surface",
-      severity: "breaking",
-      description: `Multiple candidate changes (${formatChangeIds(ids)}) modify database migrations concurrently; ordering must be verified on the combined revision.`.slice(0, 500),
-      involvedChangeIds: ids,
-      contractId: null,
-      affectedPaths: paths,
-    });
-  }
-
-  // 2. Overlapping contract modifications
-  const deltasByContract = new Map();
-  for (const cand of candidates) {
-    for (const delta of cand.contractDeltas ?? []) {
-      if (!deltasByContract.has(delta.contractId)) deltasByContract.set(delta.contractId, []);
-      deltasByContract.get(delta.contractId).push({ changeId: cand.changeId, delta });
-    }
-  }
-
-  for (const [contractId, entries] of deltasByContract.entries()) {
-    if (entries.length > 1) {
-      const ids = entries.map((e) => e.changeId).sort(compare);
-      const specs = entries.map((e) => canonicalJson(e.delta.candidateSpec));
-      const allIdentical = specs.every((s) => s === specs[0]);
-      if (!allIdentical) {
-        conflicts.push({
-          conflictId: conflictIdFor("overlapping_contract_modification", ids, contractId),
-          kind: "overlapping_contract_modification",
-          severity: "breaking",
-          description: `Candidate changes (${ids.join(", ")}) make conflicting modifications to contract ${contractId}.`,
-          involvedChangeIds: ids,
+    for (const [contractId, entries] of deltasByContract.entries()) {
+      if (entries.length > 1) {
+        const ids = entries.map((e) => e.changeId).sort(compare);
+        const specs = entries.map((e) => canonicalJson(e.delta.candidateSpec));
+        if (!specs.every((s) => s === specs[0])) {
+          conflicts.push({
+            conflictId: conflictIdFor("overlapping_contract_modification", ids, contractId),
+            kind: "overlapping_contract_modification",
+            severity: "breaking",
+            description: `Candidate changes (${ids.join(", ")}) make conflicting modifications to contract ${contractId}.`,
+            involvedChangeIds: ids,
+            contractId,
+            affectedPaths: [],
+          });
+        } else {
+          effectiveDeltas.push({
+            contractId,
+            contractName: entries[0].delta.contractName,
+            changeKind: "modified",
+            headSpec: entries[0].delta.candidateSpec,
+          });
+        }
+      } else if (entries.length === 1) {
+        effectiveDeltas.push({
           contractId,
-          affectedPaths: [],
+          contractName: entries[0].delta.contractName,
+          changeKind: "modified",
+          headSpec: entries[0].delta.candidateSpec,
         });
       }
     }
   }
 
-  // 3. Provider-consumer incompatibility across candidates using system snapshot + contract compatibility
-  if (snapshot && candidates.length > 1) {
-    const impactsByChangeId = new Map();
-    for (const cand of candidates) {
-      const impact = analyzeCrossSystemImpact({
-        snapshot,
-        changeSet: {
-          changeId: cand.changeId,
-          repositoryId,
-          headCommit: cand.headCommit,
-          changedPaths: cand.changedPaths,
-          isProvisionalLocal: false,
-          source: "merge_group",
-        },
-        contracts: baseContracts,
+  // 2. Unsupported migration / schema surfaces must remain fail-closed until migration adapters exist
+  const migrationPaths = (effectiveChangeSet.changedPaths ?? []).filter((p) =>
+    MIGRATION_PATH_RE.test(p),
+  );
+  if (migrationPaths.length > 0) {
+    allCoverageLimitations.push(
+      `Unsupported migration/schema surface(s) modified (${migrationPaths.slice(0, 5).join(", ")}); migration validation adapter is required.`,
+    );
+  }
+
+  // 3. Single-pass aggregate cross-system impact analysis against SystemSnapshot
+  let impactResult = null;
+  if (snapshot && effectiveChangeSet.changedPaths.length > 0) {
+    impactResult = analyzeCrossSystemImpact({
+      snapshot,
+      changeSet: effectiveChangeSet,
+      contracts: baseContracts,
+    });
+  }
+
+  // 4. Evaluate contract deltas derived from base/head aggregate revisions
+  const breakingContractIds = new Set();
+  for (const delta of effectiveDeltas) {
+    const baseContract = contractById.get(delta.contractId);
+    const affectedPaths = [
+      ...(delta.sourcePath ? [delta.sourcePath] : []),
+      ...(baseContract?.sourcePath && baseContract.sourcePath !== delta.sourcePath
+        ? [baseContract.sourcePath]
+        : []),
+    ].sort(compare);
+
+    if (delta.changeKind === "deleted") {
+      breakingContractIds.add(delta.contractId);
+      conflicts.push({
+        conflictId: conflictIdFor("deleted_registered_contract", involvedIds, delta.contractId),
+        kind: "deleted_registered_contract",
+        severity: "breaking",
+        description: `Registered contract "${delta.contractName ?? delta.contractId}" at "${delta.sourcePath ?? baseContract?.sourcePath ?? "unknown"}" was deleted in the aggregate change.`,
+        involvedChangeIds: involvedIds,
+        contractId: delta.contractId,
+        affectedPaths,
       });
-      impactsByChangeId.set(cand.changeId, impact);
+      continue;
     }
 
-    for (const providerCand of candidates) {
-      const providerImpact = impactsByChangeId.get(providerCand.changeId);
-      if (!providerImpact || providerImpact.affectedContractIds.length === 0) continue;
+    if (delta.unsupportedReason) {
+      allCoverageLimitations.push(delta.unsupportedReason);
+      continue;
+    }
 
-      for (const consumerCand of candidates) {
-        if (consumerCand.changeId === providerCand.changeId) continue;
-        const consumerImpact = impactsByChangeId.get(consumerCand.changeId);
-        if (!consumerImpact) continue;
+    const contractType = delta.contractType ?? baseContract?.contractType ?? "openapi";
+    if (contractType !== "openapi") {
+      allCoverageLimitations.push(
+        `Contract "${delta.contractName ?? delta.contractId}" uses unsupported type "${contractType}".`,
+      );
+      continue;
+    }
 
-        const sharedAffectedEntities = providerImpact.findings
-          .filter((f) => consumerImpact.changedEntityIds.includes(f.affectedEntityId))
-          .map((f) => f.affectedEntityId);
-
-        if (sharedAffectedEntities.length > 0) {
-          // Check if provider's contract delta is incompatible or unverified with consumer's changes
-          for (const contractId of providerImpact.affectedContractIds) {
-            const delta = (providerCand.contractDeltas ?? []).find((d) => d.contractId === contractId);
-            const baseContract = contractById.get(contractId);
-            let isBreaking = true;
-            if (delta && baseContract?.rawSpec) {
-              const compat = compareOpenApiSpecs(
-                baseContract.rawSpec,
-                delta.candidateSpec,
-                baseContract.policy ?? {},
-              );
-              isBreaking = compat.outcome !== "compatible";
-            }
-            const ids = [providerCand.changeId, consumerCand.changeId].sort(compare);
-            conflicts.push({
-              conflictId: conflictIdFor("provider_consumer_incompatibility", ids, contractId),
-              kind: "provider_consumer_incompatibility",
-              severity: isBreaking ? "breaking" : "warning",
-              description: `Change ${providerCand.changeId} modifies contract ${contractId} while ${consumerCand.changeId} modifies an impacted consumer in the same composition.`,
-              involvedChangeIds: ids,
-              contractId,
-              affectedPaths: [
-                ...new Set([...providerCand.changedPaths, ...consumerCand.changedPaths]),
-              ].sort(compare),
-            });
-          }
-        }
+    const baseSpec = delta.baseSpec ?? baseContract?.rawSpec;
+    const headSpec = delta.headSpec ?? delta.candidateSpec;
+    if (delta.changeKind === "modified" || (baseSpec && headSpec)) {
+      if (!baseSpec || !headSpec) {
+        allCoverageLimitations.push(
+          `Contract "${delta.contractName ?? delta.contractId}" is missing base or head specification for comparison.`,
+        );
+        continue;
+      }
+      const compat = compareOpenApiSpecs(
+        baseSpec,
+        headSpec,
+        baseContract?.policy ?? {},
+      );
+      if (compat.outcome === "incompatible") {
+        breakingContractIds.add(delta.contractId);
+        const contractSourcePath = delta.sourcePath ?? baseContract?.sourcePath ?? null;
+        const contractEntityIds = new Set(
+          (snapshot?.entities ?? [])
+            .filter((e) => contractSourcePath && e.path === contractSourcePath)
+            .map((e) => e.id),
+        );
+        const hasConsumerImpact = Boolean(
+          (impactResult?.findings?.some(
+            (f) => f.relationshipPath.length > 0 && impactResult.affectedContractIds.includes(delta.contractId),
+          )) ||
+            (snapshot?.relationships ?? []).some(
+              (r) =>
+                ["CONSUMES", "DEPENDS_ON", "IMPORTS"].includes(r.type) &&
+                contractEntityIds.has(r.targetEntityId),
+            ),
+        );
+        conflicts.push({
+          conflictId: conflictIdFor(
+            hasConsumerImpact ? "provider_consumer_incompatibility" : "contract_incompatibility",
+            involvedIds,
+            delta.contractId,
+          ),
+          kind: hasConsumerImpact ? "provider_consumer_incompatibility" : "contract_incompatibility",
+          severity: "breaking",
+          description: `Aggregate change introduces breaking incompatibility in contract "${delta.contractName ?? delta.contractId}": ${(compat.breakingChanges ?? []).map((b) => b.message).join("; ") || "incompatible specification change."}`.slice(0, 500),
+          involvedChangeIds: involvedIds,
+          contractId: delta.contractId,
+          affectedPaths,
+        });
+      } else if (compat.outcome === "unsupported" || compat.outcome === "invalid") {
+        allCoverageLimitations.push(
+          `Contract "${delta.contractName ?? delta.contractId}" compatibility check returned ${compat.outcome}: ${[...(compat.unsupportedFeatures ?? []), ...(compat.invalidReasons ?? [])].join("; ")}`,
+        );
       }
     }
   }
 
   const hasBreaking = conflicts.some((c) => c.severity === "breaking");
   const hasIncompleteCoverage =
-    Array.isArray(incompleteCoverageReasons) && incompleteCoverageReasons.length > 0;
+    allIncompleteReasons.length > 0 || allCoverageLimitations.length > 0;
   const outcome = hasBreaking
     ? "VIOLATION"
     : !hasIncompleteCoverage && combinedVerified && conflicts.length === 0
@@ -188,7 +234,7 @@ export function assessComposition({
       workspaceId,
       repositoryId,
       mergeGroupCommit,
-      candidateIds: candidates.map((c) => `${c.changeId}:${c.headCommit}`).sort(compare),
+      aggregateDiffFingerprint: aggregateDiffFingerprint ?? effectiveChangeSet.changeId,
     }),
   ).slice(0, 24)}`;
 
@@ -198,8 +244,15 @@ export function assessComposition({
     repositoryId,
     mergeGroupCommit,
     baseCommit,
-    candidates,
+    baseTreeSha,
+    headTreeSha,
+    aggregateDiffFingerprint,
+    ...(effectiveChangeSet.changedPaths.length > 0
+      ? { aggregateChangeSet: effectiveChangeSet }
+      : {}),
+    candidates: candidates ?? [],
     conflicts,
+    coverageLimitations: [...new Set(allCoverageLimitations)].sort(compare),
     individualEvidenceReused: false,
     outcome,
     createdAt,

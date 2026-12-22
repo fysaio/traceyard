@@ -126,6 +126,17 @@ export const changeRecordSchema = z
     workspaceId: z.string().min(1).max(128),
     repositoryId: z.string().min(1).max(128),
     changeSet: changeSetSchema,
+    aggregateBinding: z
+      .object({
+        baseSha: commitSha,
+        headSha: commitSha,
+        baseTreeSha: commitSha,
+        headTreeSha: commitSha,
+        diffFingerprint: digest,
+      })
+      .strict()
+      .nullable()
+      .optional(),
     snapshotId: z.string().regex(/^snap_[a-f0-9]{24}$/),
     contractVersions: z.array(
       z

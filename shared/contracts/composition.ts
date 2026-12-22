@@ -2,8 +2,10 @@ import { z } from "zod";
 import { repositoryPathSchema } from "./repository-index";
 import { contractIdSchema } from "./contracts-registry";
 import { assuranceOutcomeSchema } from "./assurance";
+import { changeSetSchema } from "./impact-analysis";
 
 const commitSha = z.string().regex(/^[a-f0-9]{40}$/);
+const digest = z.string().regex(/^[a-f0-9]{64}$/);
 
 export const compositionCandidateSchema = z
   .object({
@@ -34,6 +36,8 @@ export const compositionConflictSchema = z
       "provider_consumer_incompatibility",
       "overlapping_migration_or_shared_surface",
       "invalidated_individual_assumption",
+      "deleted_registered_contract",
+      "contract_incompatibility",
     ]),
     severity: z.enum(["breaking", "warning"]),
     description: z.string().min(1).max(500),
@@ -51,8 +55,13 @@ export const compositionAssessmentSchema = z
     repositoryId: z.string().min(1).max(128),
     mergeGroupCommit: commitSha,
     baseCommit: commitSha.nullable().optional(),
-    candidates: z.array(compositionCandidateSchema).min(1),
+    baseTreeSha: commitSha.nullable().optional(),
+    headTreeSha: commitSha.nullable().optional(),
+    aggregateDiffFingerprint: digest.nullable().optional(),
+    aggregateChangeSet: changeSetSchema.optional(),
+    candidates: z.array(compositionCandidateSchema).default([]),
     conflicts: z.array(compositionConflictSchema),
+    coverageLimitations: z.array(z.string().min(1).max(500)).default([]),
     individualEvidenceReused: z.literal(false),
     outcome: assuranceOutcomeSchema,
     createdAt: z.string().datetime({ offset: true }),

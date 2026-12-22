@@ -195,7 +195,7 @@ describe("Hardening Pass 5: exact revision pinning and mandatory graph-complete 
       mockFetch,
     );
 
-    expect(res.membershipComplete).toBe(false);
+    expect(res.treeComplete).toBe(false);
     expect(res.outcome).toBe("INSUFFICIENT_EVIDENCE");
     expect(res.status).toBe("BLOCKED");
     expect(postedChecks.at(-1)).toEqual({ head_sha: mgHeadSha, conclusion: "action_required" });
@@ -352,42 +352,38 @@ describe("Hardening Pass 5: exact revision pinning and mandatory graph-complete 
     );
     expect(crossSnapRes.status).toBe(404);
 
-    // 4. Authoritative composition WITHOUT snapshotId still uses Project A's snapshot and detects provider + consumer change
+    // Case 4: Authoritative aggregate diff WITHOUT snapshotId still uses Project A's snapshot and never consumes caller subset
     const mgProvCons = "3".repeat(40);
-    const breakingSpec = structuredClone(baseSpec);
-    delete (breakingSpec.paths["/items"].get.responses["200"].content["application/json"].schema
-      .properties as Record<string, unknown>).id;
+    const baseTreeSha = "a".repeat(40);
+    const headTreeSha = "b".repeat(40);
+    const diffFingerprint = "c".repeat(64);
 
     await env.DB.prepare(
       `INSERT INTO merge_group_events(
-        event_id, repository_id, head_sha, base_sha, head_ref, action, status,
-        candidates_json, membership_complete, created_at, updated_at
-      ) VALUES(?,?,?,?,?,?,?,?,1,?,?)`,
+        event_id, repository_id, head_sha, base_sha, base_tree_sha, head_tree_sha,
+        diff_fingerprint, aggregate_diff_json, tree_complete,
+        head_ref, action, status, created_at, updated_at
+      ) VALUES(?,?,?,?,?,?,?,?,1,?,?,?,?,?)`,
     )
       .bind(
         "mge_prov_cons",
         880096,
         mgProvCons,
         "0".repeat(40),
+        baseTreeSha,
+        headTreeSha,
+        diffFingerprint,
+        JSON.stringify({
+          baseSha: "0".repeat(40),
+          headSha: mgProvCons,
+          baseTreeSha,
+          headTreeSha,
+          diffFingerprint,
+          changedPaths: ["packages/api/openapi.json", "packages/web/src/client.ts"],
+        }),
         "refs/heads/gh-readonly-queue/main/pr-2",
         "checks_requested",
-        "QUEUED",
-        JSON.stringify([
-          {
-            changeId: "pr_provider",
-            headCommit: "d".repeat(40),
-            changedPaths: ["packages/api/openapi.json"],
-            contractDeltas: [
-              { contractId: ctrA.contract.contractId, contractName: "Proj A API", candidateSpec: breakingSpec },
-            ],
-          },
-          {
-            changeId: "pr_consumer",
-            headCommit: "e".repeat(40),
-            changedPaths: ["packages/web/src/client.ts"],
-            contractDeltas: [],
-          },
-        ]),
+        "ASSESSING",
         now,
         now,
       )
@@ -408,14 +404,17 @@ describe("Hardening Pass 5: exact revision pinning and mandatory graph-complete 
     );
     expect(compProvConsRes.status).toBe(201);
     const compProvConsBody = (await compProvConsRes.json()) as {
-      data: { outcome: string; conflicts: Array<{ kind: string; contractId: string | null }> };
+      data: {
+        outcome: string;
+        aggregateChangeSet?: { changedPaths: string[] };
+        conflicts: Array<{ kind: string; contractId: string | null }>;
+      };
     };
-    expect(compProvConsBody.data.outcome).toBe("VIOLATION");
-    expect(
-      compProvConsBody.data.conflicts.some(
-        (c) => c.kind === "provider_consumer_incompatibility" && c.contractId === ctrA.contract.contractId,
-      ),
-    ).toBe(true);
+    expect(compProvConsBody.data.outcome).toBe("INSUFFICIENT_EVIDENCE");
+    expect(compProvConsBody.data.aggregateChangeSet?.changedPaths).toEqual([
+      "packages/api/openapi.json",
+      "packages/web/src/client.ts",
+    ]);
     // Project B's contract must never appear in Project A's composition conflicts
     expect(
       compProvConsBody.data.conflicts.some((c) => c.contractId === ctrB.contract.contractId),

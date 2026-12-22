@@ -94,6 +94,14 @@ export async function createChangeAssessment(
     policyOverride?: Partial<AssurancePolicy>;
     previousAssessmentId?: string;
     projectId?: string;
+    aggregateBinding?: {
+      baseSha: string;
+      headSha: string;
+      baseTreeSha: string;
+      headTreeSha: string;
+      diffFingerprint: string;
+    } | null;
+    extraCoverageLimitations?: string[];
   },
 ): Promise<ChangeRecord> {
   const changeSet = changeSetSchema.parse(input.changeSet);
@@ -118,6 +126,15 @@ export async function createChangeAssessment(
     changeSet,
     contracts,
   });
+
+  if (input.extraCoverageLimitations && input.extraCoverageLimitations.length > 0) {
+    for (const lim of input.extraCoverageLimitations) {
+      if (!impactResult.coverage.unexaminedSurfaces.includes(lim)) {
+        impactResult.coverage.unexaminedSurfaces.push(lim);
+      }
+    }
+    impactResult.coverage.complete = false;
+  }
 
   const contractFingerprints = new Map<string, string>();
   const contractVersions: ChangeRecord["contractVersions"] = [];
@@ -162,6 +179,7 @@ export async function createChangeAssessment(
     workspaceId,
     repositoryId: changeSet.repositoryId,
     changeSet,
+    ...(input.aggregateBinding ? { aggregateBinding: input.aggregateBinding } : {}),
     snapshotId: snapshot.snapshotId,
     contractVersions,
     policy,
@@ -184,8 +202,8 @@ export async function createChangeAssessment(
         `INSERT INTO change_records(
           assessment_id, workspace_id, project_id, repository_id, candidate_commit, worktree_fingerprint,
           snapshot_id, policy_fingerprint, compiler_version, outcome, superseded_by_assessment_id,
-          record_json, created_at, updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          record_json, aggregate_diff_fingerprint, base_commit, base_tree_sha, head_tree_sha, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .bind(
         assessmentId,
@@ -200,6 +218,10 @@ export async function createChangeAssessment(
         outcome,
         null,
         JSON.stringify(record),
+        input.aggregateBinding?.diffFingerprint ?? changeSet.aggregateDiffFingerprint ?? null,
+        input.aggregateBinding?.baseSha ?? changeSet.baseCommit ?? null,
+        input.aggregateBinding?.baseTreeSha ?? changeSet.baseTreeSha ?? null,
+        input.aggregateBinding?.headTreeSha ?? changeSet.headTreeSha ?? null,
         now,
         now,
       ),
@@ -454,7 +476,7 @@ export async function submitEvidenceToAssessment(
   actorIdentity: string,
   rawEvidence: unknown,
   targetObligationId?: string,
-  options: { trustedSupervisor?: boolean; projectId?: string } = {},
+  options: { trustedSupervisor?: boolean; projectId?: string; env?: Env; fetcher?: typeof fetch } = {},
 ): Promise<{
   record: ChangeRecord;
   evaluations: Array<{ obligationId: string; accepted: boolean; status: string; reason: string }>;
@@ -643,6 +665,16 @@ export async function submitEvidenceToAssessment(
     await db.batch(statements.slice(i, i + 50));
   }
 
+  if (options.env) {
+    const { finalizeMergeGroupAssessment } = await import("./merge-group-service");
+    await finalizeMergeGroupAssessment(
+      options.env,
+      workspaceId,
+      assessmentId,
+      options.fetcher,
+    ).catch(() => undefined);
+  }
+
   return { record: nextRecord, evaluations };
 }
 
@@ -766,11 +798,34 @@ export async function grantAuthorizedException(
   return nextRecord;
 }
 
+export interface AuthoritativeAggregateDiffManifest {
+  baseSha: string;
+  headSha: string;
+  baseTreeSha: string;
+  headTreeSha: string;
+  diffFingerprint: string;
+  changedPaths: string[];
+}
+
+function sameSortedStringSet(a: string[], b: string[]): boolean {
+  const sa = [...new Set(a)].sort();
+  const sb = [...new Set(b)].sort();
+  if (sa.length !== sb.length) return false;
+  for (let i = 0; i < sa.length; i++) {
+    if (sa[i] !== sb[i]) return false;
+  }
+  return true;
+}
+
 export async function verifyCombinedChangeRecord(
   db: D1Database,
   workspaceId: string,
   repositoryOrProjectId: string,
   mergeGroupCommit: string,
+  options: {
+    expectedManifest?: AuthoritativeAggregateDiffManifest;
+    assessmentId?: string;
+  } = {},
 ): Promise<{
   verified: boolean;
   assessmentId: string | null;
@@ -778,20 +833,41 @@ export async function verifyCombinedChangeRecord(
   projectId: string | null;
   reason: string;
 }> {
-  const row = await db
-    .prepare(
-      `SELECT assessment_id, project_id, superseded_by_assessment_id, record_json
-       FROM change_records
-       WHERE workspace_id=? AND (project_id=? OR repository_id=?) AND candidate_commit=?
-       ORDER BY created_at DESC, rowid DESC LIMIT 1`,
-    )
-    .bind(workspaceId, repositoryOrProjectId, repositoryOrProjectId, mergeGroupCommit)
-    .first<{
-      assessment_id: string;
-      project_id: string | null;
-      superseded_by_assessment_id: string | null;
-      record_json: string;
-    }>();
+  const row = options.assessmentId
+    ? await db
+        .prepare(
+          `SELECT assessment_id, project_id, superseded_by_assessment_id, record_json
+           FROM change_records
+           WHERE workspace_id=? AND assessment_id=? AND (project_id=? OR repository_id=?) AND candidate_commit=?
+           LIMIT 1`,
+        )
+        .bind(
+          workspaceId,
+          options.assessmentId,
+          repositoryOrProjectId,
+          repositoryOrProjectId,
+          mergeGroupCommit,
+        )
+        .first<{
+          assessment_id: string;
+          project_id: string | null;
+          superseded_by_assessment_id: string | null;
+          record_json: string;
+        }>()
+    : await db
+        .prepare(
+          `SELECT assessment_id, project_id, superseded_by_assessment_id, record_json
+           FROM change_records
+           WHERE workspace_id=? AND (project_id=? OR repository_id=?) AND candidate_commit=?
+           ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+        )
+        .bind(workspaceId, repositoryOrProjectId, repositoryOrProjectId, mergeGroupCommit)
+        .first<{
+          assessment_id: string;
+          project_id: string | null;
+          superseded_by_assessment_id: string | null;
+          record_json: string;
+        }>();
 
   if (!row) {
     return {
@@ -858,6 +934,136 @@ export async function verifyCombinedChangeRecord(
       projectId: row.project_id,
       reason: "Combined-revision ChangeRecord has no compiled obligations.",
     };
+  }
+
+  // Retrieve & validate the authoritative persisted aggregate-diff manifest
+  const effectiveProjectId = row.project_id ?? repositoryOrProjectId;
+  const mgRow = await db
+    .prepare(
+      `SELECT m.status, m.base_sha, m.head_sha, m.base_tree_sha, m.head_tree_sha,
+              m.diff_fingerprint, m.aggregate_diff_json, m.tree_complete
+       FROM merge_group_events m
+       JOIN project_repositories r ON r.repository_id = m.repository_id
+       JOIN projects p ON p.id = r.project_id
+       WHERE p.owner_user_id=? AND r.project_id=? AND m.head_sha=?
+       ORDER BY m.created_at DESC LIMIT 1`,
+    )
+    .bind(workspaceId, effectiveProjectId, mergeGroupCommit)
+    .first<{
+      status: string;
+      base_sha: string | null;
+      head_sha: string;
+      base_tree_sha: string | null;
+      head_tree_sha: string | null;
+      diff_fingerprint: string | null;
+      aggregate_diff_json: string | null;
+      tree_complete: number;
+    }>();
+
+  if (mgRow?.status === "CANCELLED") {
+    return {
+      verified: false,
+      assessmentId: record.assessmentId,
+      snapshotId: record.snapshotId,
+      projectId: row.project_id,
+      reason: "Merge-group event was destroyed (CANCELLED).",
+    };
+  }
+
+  let authoritativeManifest: AuthoritativeAggregateDiffManifest | null =
+    options.expectedManifest ?? null;
+
+  if (!authoritativeManifest) {
+    if (!mgRow || mgRow.tree_complete !== 1 || !mgRow.aggregate_diff_json) {
+      return {
+        verified: false,
+        assessmentId: record.assessmentId,
+        snapshotId: record.snapshotId,
+        projectId: row.project_id,
+        reason: "Authoritative persisted aggregate-diff manifest is missing or incomplete.",
+      };
+    }
+    try {
+      const parsedManifest = JSON.parse(mgRow.aggregate_diff_json) as AuthoritativeAggregateDiffManifest;
+      if (
+        !parsedManifest ||
+        parsedManifest.headSha !== mgRow.head_sha ||
+        parsedManifest.baseSha !== mgRow.base_sha ||
+        parsedManifest.baseTreeSha !== mgRow.base_tree_sha ||
+        parsedManifest.headTreeSha !== mgRow.head_tree_sha ||
+        parsedManifest.diffFingerprint !== mgRow.diff_fingerprint ||
+        !Array.isArray(parsedManifest.changedPaths)
+      ) {
+        return {
+          verified: false,
+          assessmentId: record.assessmentId,
+          snapshotId: record.snapshotId,
+          projectId: row.project_id,
+          reason: "Persisted aggregate-diff manifest failed integrity check.",
+        };
+      }
+      authoritativeManifest = parsedManifest;
+    } catch {
+      return {
+        verified: false,
+        assessmentId: record.assessmentId,
+        snapshotId: record.snapshotId,
+        projectId: row.project_id,
+        reason: "Persisted aggregate-diff manifest is malformed.",
+      };
+    }
+  }
+
+  // Verify ChangeRecord cryptographic binding to authoritative aggregate diff
+  const binding = record.aggregateBinding;
+  if (
+    !binding ||
+    binding.baseSha !== authoritativeManifest.baseSha ||
+    binding.headSha !== authoritativeManifest.headSha ||
+    binding.baseTreeSha !== authoritativeManifest.baseTreeSha ||
+    binding.headTreeSha !== authoritativeManifest.headTreeSha ||
+    binding.diffFingerprint !== authoritativeManifest.diffFingerprint ||
+    record.changeSet.baseCommit !== authoritativeManifest.baseSha ||
+    record.changeSet.baseTreeSha !== authoritativeManifest.baseTreeSha ||
+    record.changeSet.headTreeSha !== authoritativeManifest.headTreeSha ||
+    record.changeSet.aggregateDiffFingerprint !== authoritativeManifest.diffFingerprint
+  ) {
+    return {
+      verified: false,
+      assessmentId: record.assessmentId,
+      snapshotId: record.snapshotId,
+      projectId: row.project_id,
+      reason: "ChangeRecord aggregate diff binding (base/head/tree/fingerprint) does not match authoritative manifest.",
+    };
+  }
+
+  if (!sameSortedStringSet(record.changeSet.changedPaths, authoritativeManifest.changedPaths)) {
+    return {
+      verified: false,
+      assessmentId: record.assessmentId,
+      snapshotId: record.snapshotId,
+      projectId: row.project_id,
+      reason: "ChangeRecord changedPaths do not match authoritative aggregate tree diff.",
+    };
+  }
+
+  // Verify contract version fingerprints against current registry
+  for (const cv of record.contractVersions) {
+    const verRow = await db
+      .prepare(
+        "SELECT content_fingerprint FROM contract_versions WHERE workspace_id=? AND contract_id=? AND version_id=?",
+      )
+      .bind(workspaceId, cv.contractId, cv.versionId)
+      .first<{ content_fingerprint: string }>();
+    if (!verRow || verRow.content_fingerprint !== cv.contentFingerprint) {
+      return {
+        verified: false,
+        assessmentId: record.assessmentId,
+        snapshotId: record.snapshotId,
+        projectId: row.project_id,
+        reason: `Contract version ${cv.contractId}@${cv.versionId} fingerprint mismatch or missing.`,
+      };
+    }
   }
 
   // Run stale invalidation against latest snapshot, contracts, and policy
@@ -962,10 +1168,12 @@ export async function assessAndSaveComposition(
     });
   }
 
-  // Derive authoritative constituent candidates from persisted merge_group_events scoped to this project.
+  // Derive authoritative aggregate diff manifest from persisted merge_group_events scoped to this project.
+  // PR membership (candidates_json / membership_complete) is never an assurance dependency.
   const mgRow = await db
     .prepare(
-      `SELECT m.candidates_json, m.membership_complete
+      `SELECT m.base_sha, m.head_sha, m.base_tree_sha, m.head_tree_sha,
+              m.diff_fingerprint, m.aggregate_diff_json, m.tree_complete
        FROM merge_group_events m
        JOIN project_repositories r ON r.repository_id = m.repository_id
        JOIN projects p ON p.id = r.project_id
@@ -973,29 +1181,61 @@ export async function assessAndSaveComposition(
        ORDER BY m.created_at DESC LIMIT 1`,
     )
     .bind(workspaceId, projectId, input.mergeGroupCommit)
-    .first<{ candidates_json: string | null; membership_complete: number }>();
+    .first<{
+      base_sha: string | null;
+      head_sha: string;
+      base_tree_sha: string | null;
+      head_tree_sha: string | null;
+      diff_fingerprint: string | null;
+      aggregate_diff_json: string | null;
+      tree_complete: number;
+    }>();
 
-  let effectiveCandidates = input.candidates;
+  let authoritativeManifest: AuthoritativeAggregateDiffManifest | null = null;
+  let aggregateChangeSet: ChangeSet | null = null;
   const incompleteCoverageReasons: string[] = [];
 
-  if (mgRow && mgRow.membership_complete === 1 && mgRow.candidates_json) {
+  if (mgRow && mgRow.tree_complete === 1 && mgRow.aggregate_diff_json) {
     try {
-      const authCandidates = JSON.parse(mgRow.candidates_json) as CompositionCandidate[];
-      if (Array.isArray(authCandidates) && authCandidates.length > 0) {
-        effectiveCandidates = authCandidates;
+      const parsedManifest = JSON.parse(mgRow.aggregate_diff_json) as AuthoritativeAggregateDiffManifest;
+      if (
+        parsedManifest &&
+        parsedManifest.headSha === mgRow.head_sha &&
+        parsedManifest.baseSha === mgRow.base_sha &&
+        parsedManifest.baseTreeSha === mgRow.base_tree_sha &&
+        parsedManifest.headTreeSha === mgRow.head_tree_sha &&
+        parsedManifest.diffFingerprint === mgRow.diff_fingerprint &&
+        Array.isArray(parsedManifest.changedPaths)
+      ) {
+        authoritativeManifest = parsedManifest;
+        if (parsedManifest.changedPaths.length > 0) {
+          aggregateChangeSet = {
+            changeId: `chg_mg_${parsedManifest.headSha.slice(0, 12)}`,
+            repositoryId: projectId,
+            baseCommit: parsedManifest.baseSha,
+            headCommit: parsedManifest.headSha,
+            baseTreeSha: parsedManifest.baseTreeSha,
+            headTreeSha: parsedManifest.headTreeSha,
+            mergeGroupCommit: parsedManifest.headSha,
+            aggregateDiffFingerprint: parsedManifest.diffFingerprint,
+            isProvisionalLocal: false,
+            changedPaths: parsedManifest.changedPaths,
+            source: "merge_group",
+          };
+        }
       } else {
         incompleteCoverageReasons.push(
-          "Authoritative merge-group constituent set is empty.",
+          "Authoritative aggregate-diff manifest failed integrity check.",
         );
       }
     } catch {
       incompleteCoverageReasons.push(
-        "Authoritative merge-group constituent set could not be parsed.",
+        "Authoritative aggregate-diff manifest could not be parsed.",
       );
     }
   } else {
     incompleteCoverageReasons.push(
-      "Caller-supplied candidates are provisional; complete merge-group membership was not established from a trusted server-side source.",
+      "Caller-supplied candidates are provisional; authoritative server-side aggregate tree diff was not established.",
     );
   }
 
@@ -1004,6 +1244,7 @@ export async function assessAndSaveComposition(
     workspaceId,
     projectId,
     input.mergeGroupCommit,
+    authoritativeManifest ? { expectedManifest: authoritativeManifest } : {},
   );
 
   // Resolve mandatory project-scoped SystemSnapshot
@@ -1040,8 +1281,12 @@ export async function assessAndSaveComposition(
       workspaceId,
       repositoryId: projectId,
       mergeGroupCommit: input.mergeGroupCommit,
-      baseCommit: input.baseCommit ?? null,
-      candidates: effectiveCandidates,
+      baseCommit: authoritativeManifest?.baseSha ?? input.baseCommit ?? null,
+      baseTreeSha: authoritativeManifest?.baseTreeSha ?? null,
+      headTreeSha: authoritativeManifest?.headTreeSha ?? null,
+      aggregateDiffFingerprint: authoritativeManifest?.diffFingerprint ?? null,
+      aggregateChangeSet,
+      candidates: input.candidates,
       baseContracts: contractsWithRaw,
       snapshot,
       combinedVerified: verification.verified && incompleteCoverageReasons.length === 0,

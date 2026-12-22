@@ -904,7 +904,7 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
             `agent:${selected.grantId}`,
             envelope,
             args.obligationId,
-            { trustedSupervisor: false, projectId: selected.projectId },
+            { trustedSupervisor: false, projectId: selected.projectId, env: c.env },
           );
           const updatedObl = submitted.record.obligations.find(
             (o) => o.obligationId === args.obligationId,
