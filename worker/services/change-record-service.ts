@@ -914,6 +914,43 @@ export async function assessAndSaveComposition(
   const contracts = await listContracts(db, workspaceId);
   const now = nowIso();
 
+  // Derive authoritative constituent candidates from persisted merge_group_events if available.
+  const mgRow = await db
+    .prepare(
+      `SELECT m.candidates_json, m.membership_complete
+       FROM merge_group_events m
+       JOIN project_repositories r ON r.repository_id = m.repository_id
+       JOIN projects p ON p.id = r.project_id
+       WHERE p.owner_user_id=? AND (r.project_id=? OR m.repository_id=?) AND m.head_sha=?
+       ORDER BY m.created_at DESC LIMIT 1`,
+    )
+    .bind(workspaceId, input.repositoryId, input.repositoryId, input.mergeGroupCommit)
+    .first<{ candidates_json: string | null; membership_complete: number }>();
+
+  let effectiveCandidates = input.candidates;
+  const incompleteCoverageReasons: string[] = [];
+
+  if (mgRow && mgRow.membership_complete === 1 && mgRow.candidates_json) {
+    try {
+      const authCandidates = JSON.parse(mgRow.candidates_json) as CompositionCandidate[];
+      if (Array.isArray(authCandidates) && authCandidates.length > 0) {
+        effectiveCandidates = authCandidates;
+      } else {
+        incompleteCoverageReasons.push(
+          "Authoritative merge-group constituent set is empty.",
+        );
+      }
+    } catch {
+      incompleteCoverageReasons.push(
+        "Authoritative merge-group constituent set could not be parsed.",
+      );
+    }
+  } else {
+    incompleteCoverageReasons.push(
+      "Caller-supplied candidates are provisional; complete merge-group membership was not established from a trusted server-side source.",
+    );
+  }
+
   const verification = await verifyCombinedChangeRecord(
     db,
     workspaceId,
@@ -927,10 +964,11 @@ export async function assessAndSaveComposition(
       repositoryId: input.repositoryId,
       mergeGroupCommit: input.mergeGroupCommit,
       baseCommit: input.baseCommit ?? null,
-      candidates: input.candidates,
+      candidates: effectiveCandidates,
       baseContracts: contracts,
       snapshot,
-      combinedVerified: verification.verified,
+      combinedVerified: verification.verified && incompleteCoverageReasons.length === 0,
+      incompleteCoverageReasons,
       createdAt: now,
     }),
   );

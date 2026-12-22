@@ -355,6 +355,7 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
 
     const postedChecks: Array<{ head_sha: string; conclusion: string }> = [];
     let prFilesByNumber: Record<number, { headSha: string; files: string[]; spec?: unknown }> = {};
+    let associatedPullNumbers: number[] = [];
 
     const mockGitHubFetch: typeof fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -368,6 +369,34 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
         const body = JSON.parse(String(init.body)) as { head_sha: string; conclusion: string };
         postedChecks.push({ head_sha: body.head_sha, conclusion: body.conclusion });
         return new Response(JSON.stringify({ id: postedChecks.length }), { status: 201 });
+      }
+      if (url.includes("/compare/")) {
+        const commits = associatedPullNumbers
+          .map((n) => prFilesByNumber[n]?.headSha)
+          .filter(Boolean)
+          .map((sha) => ({ sha, parents: [{ sha: "0".repeat(40) }] }));
+        return new Response(
+          JSON.stringify({ total_commits: commits.length, commits }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/commits/") && url.includes("/pulls")) {
+        return new Response(
+          JSON.stringify(
+            associatedPullNumbers.map((number) => ({
+              number,
+              head: { sha: prFilesByNumber[number]?.headSha },
+            })),
+          ),
+          { status: 200 },
+        );
+      }
+      const prCommitsMatch = /\/pulls\/(\d+)\/commits/.exec(url);
+      if (prCommitsMatch) {
+        const num = Number(prCommitsMatch[1]);
+        const entry = prFilesByNumber[num];
+        if (!entry) return new Response("Not found", { status: 404 });
+        return new Response(JSON.stringify([{ sha: entry.headSha }]), { status: 200 });
       }
       const prMatch = /\/pulls\/(\d+)$/.exec(url);
       if (prMatch) {
@@ -443,6 +472,7 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
 
     // Case 2: Compatible PRs WITHOUT combined-revision evidence -> INSUFFICIENT_EVIDENCE / BLOCKED
     const shaUnverified = "2".repeat(40);
+    associatedPullNumbers = [10, 11];
     prFilesByNumber = {
       10: { headSha: "a".repeat(40), files: ["src/a.ts"] },
       11: { headSha: "b".repeat(40), files: ["src/b.ts"] },
@@ -454,7 +484,7 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
         repository: { id: repoNumericId },
         merge_group: {
           head_sha: shaUnverified,
-          constituent_pulls: [{ number: 10 }, { number: 11 }],
+          base_sha: "0".repeat(40),
         },
       },
       mockGitHubFetch,
@@ -504,7 +534,7 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
         repository: { id: repoNumericId },
         merge_group: {
           head_sha: shaCompatible,
-          constituent_pulls: [{ number: 10 }, { number: 11 }],
+          base_sha: "0".repeat(40),
         },
       },
       mockGitHubFetch,
@@ -521,6 +551,7 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
     const specP2 = structuredClone(baseSpec);
     (specP2.paths["/items"].get.responses["200"].content["application/json"].schema
       .properties as Record<string, unknown>).tag = { type: "number" };
+    associatedPullNumbers = [20, 21];
     prFilesByNumber = {
       20: { headSha: "c".repeat(40), files: ["openapi.json"], spec: specP1 },
       21: { headSha: "d".repeat(40), files: ["openapi.json"], spec: specP2 },
@@ -532,7 +563,7 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
         repository: { id: repoNumericId },
         merge_group: {
           head_sha: shaConflict,
-          constituent_pulls: [{ number: 20 }, { number: 21 }],
+          base_sha: "0".repeat(40),
         },
       },
       mockGitHubFetch,
@@ -551,7 +582,7 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
         repository: { id: repoNumericId },
         merge_group: {
           head_sha: shaConflict,
-          constituent_pulls: [{ number: 20 }, { number: 21 }],
+          base_sha: "0".repeat(40),
         },
       },
       mockGitHubFetch,
@@ -577,7 +608,7 @@ describe("Hardening Pass 2: staleness, project write isolation, merge groups, an
       {
         action: "checks_requested",
         repository: { id: repoNumericId },
-        merge_group: { head_sha: shaDestroyed, constituent_pulls: [{ number: 10 }] },
+        merge_group: { head_sha: shaDestroyed, base_sha: "0".repeat(40) },
       },
       mockGitHubFetch,
     );

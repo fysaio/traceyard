@@ -83,6 +83,25 @@ Base commit on `origin/main`: `bdf55cf54e882148e936a080f2927c2043ce4842`
       3. `tests/unit/cli.test.ts` > `dependencies at an exact commit > links the clone's node_modules when the lockfile matches, and cleanup never deletes them`
       4. `tests/unit/local-evidence.test.ts` > `working-tree snapshots > hashes generated dependency symlinks without following them` (also failed in Stage 0 baseline)
       5. `tests/unit/local-evidence.test.ts` > `working-tree snapshots > preserves unusual names and safely fingerprints dangling links` (also failed in Stage 0 baseline)
+- **Hardening Pass 4**:
+  - **Authoritative composition inputs** (`migrations/0032_authoritative_composition.sql`, `worker/services/change-record-service.ts`): `assessAndSaveComposition` derives constituent candidates from persisted `merge_group_events` (`membership_complete = 1`) when present; otherwise caller-supplied candidates are treated as provisional with `incompleteCoverageReasons` and can never produce `SATISFIED`.
+  - **Real GitHub `merge_group` schema & commit-coverage verification** (`worker/services/merge-group-service.ts`): removed reliance on synthetic `constituent_pulls` and `head_ref` fallback; requires `base_sha`, verifies `/compare/{base_sha}...{head_sha}` is non-truncated, enumerates `/commits/{head_sha}/pulls`, fetches `/pulls/{number}/commits`, and fails closed if associated PRs are empty, partial, or leave any non-merge commit in the range unaccounted for. Persists `candidates_json` and `membership_complete`.
+  - **Contract-version invalidation test** (`tests/integration/assurance-hardening-pass4.test.ts`): verifies a genuinely `SATISFIED` combined `ChangeRecord` is invalidated (`verified: false`, `stale`) when a new version of an affected contract is registered and approved.
+  - **Verification (Hardening Pass 4)**:
+    - `npm run lint`: **PASS**.
+    - `npm run typecheck`, `npm run build`, `npm run build:managed`: **PASS**.
+    - `npm run test:integration` (including `assurance-hardening-pass4.test.ts`): **27/27 files, 164/164 tests PASS**.
+    - Complete unit suite (`npm run test:unit`): **33/40 files passed, 7 failed** (287 passed, 9 failed, 3 skipped / 299 total). Every one of the 9 failing tests is a strict subset of the Stage 0 baseline (`bdf55cf5`) failures on this same Windows host (0 new regressions):
+      1. `tests/unit/agent-runner.test.ts` > `runs real project checks and reports FAILED using the local runner with actual spans` *(in Stage 0 baseline)*
+      2. `tests/unit/cli-mcp.test.ts` > `traceyard mcp > persists discover, plan, run, inspect and verify without re-entering test identifiers` *(in Stage 0 baseline)*
+      3. `tests/unit/cli-mcp.test.ts` > `dependency cache > installs a lockfile's dependencies once and reuses them at other commits` *(in Stage 0 baseline)*
+      4. `tests/unit/cli-setup.test.ts` > `traceyard setup > sets up the pnpm workspace from #83 and reaches exact-commit verified-fix evidence` *(in Stage 0 baseline)*
+      5. `tests/unit/cli.test.ts` > `dependencies at an exact commit > links the clone's node_modules when the lockfile matches, and cleanup never deletes them` *(in Stage 0 baseline)*
+      6. `tests/unit/local-evidence.test.ts` > `working-tree snapshots > hashes generated dependency symlinks without following them` *(in Stage 0 baseline)*
+      7. `tests/unit/local-evidence.test.ts` > `working-tree snapshots > preserves unusual names and safely fingerprints dangling links` *(in Stage 0 baseline)*
+      8. `tests/unit/request-runner.test.ts` > `executes a saved HTTP request against a real application with verdict false` *(in Stage 0 baseline)*
+      9. `tests/unit/telemetry-relay.test.ts` > `repository .env.traceyard > does not override settings already in the environment` *(in Stage 0 baseline)*
+    - Browser/E2E (`npm run test:e2e`, `playwright.investigations.config.ts`): **Not run**.
 
 ### Known Remaining Items (Future Iterations)
 - **Additional contract adapters**: `asyncapi`, `protobuf`, `graphql`, `db_schema`, and `db_migration` adapters currently return `unsupported_feature` (fail-closed) through the extensible adapter registry in `packages/core/src/contract-compatibility.mjs`.

@@ -18,14 +18,9 @@ export interface MergeGroupWebhookPayload {
     head_sha: string;
     base_sha?: string;
     head_ref?: string;
-    constituent_pulls?: Array<{ number: number; head_sha?: string }>;
+    base_ref?: string;
+    head_commit?: { id?: string; message?: string };
   };
-}
-
-function parsePrNumbersFromRef(headRef?: string): Array<{ number: number; head_sha?: string }> {
-  if (!headRef) return [];
-  const match = /\/pr-(\d+)(?:-|$)/.exec(headRef);
-  return match ? [{ number: Number(match[1]) }] : [];
 }
 
 function decodeBase64Json(content: string): unknown {
@@ -46,6 +41,7 @@ export async function processMergeGroupEvent(
   outcome: string | null;
   compositionId: string | null;
   checkRunId: number | null;
+  membershipComplete?: boolean;
   deduplicated?: boolean;
 }> {
   const repoId = payload.repository?.id;
@@ -58,7 +54,7 @@ export async function processMergeGroupEvent(
   const now = nowIso();
 
   const existing = await env.DB.prepare(
-    "SELECT event_id, status, outcome, composition_id, check_run_id FROM merge_group_events WHERE repository_id=? AND head_sha=?",
+    "SELECT event_id, status, outcome, composition_id, check_run_id, membership_complete FROM merge_group_events WHERE repository_id=? AND head_sha=?",
   )
     .bind(repoId, mg.head_sha)
     .first<{
@@ -67,6 +63,7 @@ export async function processMergeGroupEvent(
       outcome: string | null;
       composition_id: string | null;
       check_run_id: number | null;
+      membership_complete: number;
     }>();
 
   // Out-of-order / duplicate guard:
@@ -79,6 +76,7 @@ export async function processMergeGroupEvent(
         outcome: existing.outcome,
         compositionId: existing.composition_id,
         checkRunId: existing.check_run_id,
+        membershipComplete: Boolean(existing.membership_complete),
         deduplicated: true,
       };
     }
@@ -92,6 +90,7 @@ export async function processMergeGroupEvent(
         outcome: existing.outcome,
         compositionId: existing.composition_id,
         checkRunId: existing.check_run_id,
+        membershipComplete: Boolean(existing.membership_complete),
         deduplicated: true,
       };
     }
@@ -102,10 +101,10 @@ export async function processMergeGroupEvent(
   if (action === "destroyed") {
     await env.DB.prepare(
       `INSERT INTO merge_group_events(
-        event_id, repository_id, head_sha, base_sha, head_ref, action, status, outcome, created_at, updated_at
-      ) VALUES(?,?,?,?,?,?,?,?,?,?)
+        event_id, repository_id, head_sha, base_sha, head_ref, action, status, outcome, membership_complete, created_at, updated_at
+      ) VALUES(?,?,?,?,?,?,?,?,0,?,?)
       ON CONFLICT(repository_id, head_sha) DO UPDATE SET
-        action='destroyed', status='CANCELLED', outcome='INSUFFICIENT_EVIDENCE', updated_at=excluded.updated_at`,
+        action='destroyed', status='CANCELLED', outcome='INSUFFICIENT_EVIDENCE', membership_complete=0, updated_at=excluded.updated_at`,
     )
       .bind(
         eventId,
@@ -127,13 +126,14 @@ export async function processMergeGroupEvent(
       outcome: "INSUFFICIENT_EVIDENCE",
       compositionId: existing?.composition_id ?? null,
       checkRunId: existing?.check_run_id ?? null,
+      membershipComplete: false,
     };
   }
 
   await env.DB.prepare(
     `INSERT INTO merge_group_events(
-      event_id, repository_id, head_sha, base_sha, head_ref, action, status, created_at, updated_at
-    ) VALUES(?,?,?,?,?,?,?,?,?)
+      event_id, repository_id, head_sha, base_sha, head_ref, action, status, membership_complete, created_at, updated_at
+    ) VALUES(?,?,?,?,?,?,?,0,?,?)
     ON CONFLICT(repository_id, head_sha) DO UPDATE SET
       action=excluded.action, status='ASSESSING', updated_at=excluded.updated_at`,
   )
@@ -177,47 +177,75 @@ export async function processMergeGroupEvent(
       outcome: "INSUFFICIENT_EVIDENCE",
       compositionId: null,
       checkRunId: null,
+      membershipComplete: false,
     };
   }
 
   const incompleteReasons: string[] = [];
 
-  // 1. Identify constituent PRs with exact expected revisions
-  let constituentPulls: Array<{ number: number; head_sha?: string }> =
-    mg.constituent_pulls ?? [];
-  if (constituentPulls.length === 0) {
+  // 1. Verify exact commit range via GitHub compare(base_sha...head_sha)
+  let rangeCommits: Array<{ sha: string; parents?: Array<{ sha: string }> }> = [];
+  if (!mg.base_sha || !/^[a-f0-9]{40}$/.test(mg.base_sha)) {
+    incompleteReasons.push(
+      "merge_group.base_sha is missing; cannot verify complete constituent commit membership.",
+    );
+  } else {
     try {
-      const pulls = await githubRequest<
-        Array<{ number: number; head?: { sha?: string } }>
-      >(
+      const cmp = await githubRequest<{
+        total_commits?: number;
+        commits?: Array<{ sha: string; parents?: Array<{ sha: string }> }>;
+      }>(
         env,
         repo.installation_id,
-        `/repos/${repo.full_name}/commits/${mg.head_sha}/pulls?per_page=100`,
+        `/repos/${repo.full_name}/compare/${mg.base_sha}...${mg.head_sha}`,
         {},
         fetcher,
       );
-      if (Array.isArray(pulls) && pulls.length > 0) {
-        constituentPulls = pulls.map((p) => ({
-          number: p.number,
-          ...(p.head?.sha ? { head_sha: p.head.sha } : {}),
-        }));
-        if (pulls.length >= 100) {
+      if (!Array.isArray(cmp.commits) || cmp.commits.length === 0) {
+        incompleteReasons.push(
+          `GitHub compare ${mg.base_sha}...${mg.head_sha} returned no commits.`,
+        );
+      } else {
+        rangeCommits = cmp.commits;
+        if (typeof cmp.total_commits === "number" && cmp.total_commits > cmp.commits.length) {
           incompleteReasons.push(
-            "Constituent PR enumeration reached 100 items and may be incomplete.",
+            `GitHub compare was truncated (${cmp.commits.length} of ${cmp.total_commits} commits returned).`,
           );
         }
       }
     } catch {
       incompleteReasons.push(
-        `Failed to enumerate constituent pull requests for ${mg.head_sha}.`,
+        `Failed to retrieve commit comparison ${mg.base_sha}...${mg.head_sha}.`,
       );
     }
   }
-  if (constituentPulls.length === 0) {
-    constituentPulls = parsePrNumbersFromRef(mg.head_ref);
-  }
-  if (constituentPulls.length === 0) {
-    incompleteReasons.push("No constituent pull requests identified for merge group.");
+
+  // 2. Enumerate associated PRs from GitHub (never trust head_ref alone)
+  let associatedPulls: Array<{ number: number; head?: { sha?: string } }> = [];
+  try {
+    const pulls = await githubRequest<Array<{ number: number; head?: { sha?: string } }>>(
+      env,
+      repo.installation_id,
+      `/repos/${repo.full_name}/commits/${mg.head_sha}/pulls?per_page=100`,
+      {},
+      fetcher,
+    );
+    if (!Array.isArray(pulls) || pulls.length === 0) {
+      incompleteReasons.push(
+        `GitHub returned no associated pull requests for merge_group commit ${mg.head_sha}.`,
+      );
+    } else {
+      associatedPulls = pulls;
+      if (pulls.length >= 100) {
+        incompleteReasons.push(
+          "Associated pull request enumeration reached 100 items and may be incomplete.",
+        );
+      }
+    }
+  } catch {
+    incompleteReasons.push(
+      `Failed to enumerate associated pull requests for ${mg.head_sha}.`,
+    );
   }
 
   const contracts = await listContracts(env.DB, repo.owner_user_id, undefined, repo.project_id);
@@ -235,11 +263,12 @@ export async function processMergeGroupEvent(
     });
   }
 
-  // 2. Fetch constituent PR metadata, paginated changed files, and contract deltas.
-  // Never continue silently with partial candidates if any constituent PR fails.
+  // 3. Fetch constituent PR metadata, commits, paginated changed files, and contract deltas.
   const candidates: CompositionCandidate[] = [];
-  for (const constituent of constituentPulls) {
-    const prNum = constituent.number;
+  const coveredCommitShas = new Set<string>();
+
+  for (const assoc of associatedPulls) {
+    const prNum = assoc.number;
     try {
       const pr = await githubRequest<{ number: number; head: { sha: string } }>(
         env,
@@ -248,11 +277,35 @@ export async function processMergeGroupEvent(
         {},
         fetcher,
       );
-      if (constituent.head_sha && pr.head.sha !== constituent.head_sha) {
+      if (assoc.head?.sha && pr.head.sha !== assoc.head.sha) {
         incompleteReasons.push(
-          `PR #${prNum} head SHA changed (${pr.head.sha}) from merge-group constituent SHA (${constituent.head_sha}).`,
+          `PR #${prNum} head SHA changed (${pr.head.sha}) from associated PR SHA (${assoc.head.sha}).`,
         );
         continue;
+      }
+      coveredCommitShas.add(pr.head.sha);
+
+      // Fetch PR commits to prove commit-range membership coverage
+      try {
+        const prCommits = await githubRequest<Array<{ sha: string }>>(
+          env,
+          repo.installation_id,
+          `/repos/${repo.full_name}/pulls/${prNum}/commits?per_page=100`,
+          {},
+          fetcher,
+        );
+        if (!Array.isArray(prCommits)) {
+          incompleteReasons.push(`Invalid commit list response for PR #${prNum}.`);
+        } else {
+          for (const pc of prCommits) {
+            if (pc.sha) coveredCommitShas.add(pc.sha);
+          }
+          if (prCommits.length >= 100) {
+            incompleteReasons.push(`PR #${prNum} commit list reached 100 items and may be truncated.`);
+          }
+        }
+      } catch {
+        incompleteReasons.push(`Failed to retrieve commits for PR #${prNum}.`);
       }
 
       // Paginate changed files completely
@@ -328,13 +381,30 @@ export async function processMergeGroupEvent(
     }
   }
 
-  if (candidates.length !== constituentPulls.length) {
+  if (candidates.length !== associatedPulls.length) {
     incompleteReasons.push(
-      `Retrieved ${candidates.length} of ${constituentPulls.length} constituent PRs.`,
+      `Retrieved ${candidates.length} of ${associatedPulls.length} associated PRs.`,
     );
   }
 
-  // 3. Independently validate combined-revision ChangeRecord (never trust raw outcome column)
+  // 4. Verify every non-merge commit in base_sha...head_sha is accounted for by discovered PRs
+  if (rangeCommits.length > 0 && associatedPulls.length > 0) {
+    const unaccounted = rangeCommits
+      .filter((c) => {
+        const isMergeCommit = (c.parents?.length ?? 0) >= 2 || c.sha === mg.head_sha;
+        return !isMergeCommit && !coveredCommitShas.has(c.sha);
+      })
+      .map((c) => c.sha);
+    if (unaccounted.length > 0) {
+      incompleteReasons.push(
+        `Merge group contains ${unaccounted.length} unaccounted commit(s) not covered by associated PRs: ${unaccounted.slice(0, 3).join(", ")}.`,
+      );
+    }
+  }
+
+  const membershipComplete = incompleteReasons.length === 0 && candidates.length > 0;
+
+  // 5. Independently validate combined-revision ChangeRecord (never trust raw outcome column)
   const combinedVerification = await verifyCombinedChangeRecord(
     env.DB,
     repo.owner_user_id,
@@ -367,7 +437,7 @@ export async function processMergeGroupEvent(
         candidates,
         baseContracts: contractsWithRaw,
         snapshot,
-        combinedVerified: combinedVerification.verified && incompleteReasons.length === 0,
+        combinedVerified: combinedVerification.verified && membershipComplete,
         incompleteCoverageReasons: incompleteReasons,
         createdAt: nowIso(),
       }),
@@ -449,14 +519,16 @@ export async function processMergeGroupEvent(
 
   await env.DB.prepare(
     `UPDATE merge_group_events
-     SET status=?, outcome=?, composition_id=?, constituent_prs_json=?, check_run_id=?, error_message=?, updated_at=?
+     SET status=?, outcome=?, composition_id=?, constituent_prs_json=?, candidates_json=?, membership_complete=?, check_run_id=?, error_message=?, updated_at=?
      WHERE event_id=?`,
   )
     .bind(
       finalStatus,
       outcome,
       compositionId,
-      JSON.stringify(constituentPulls.map((p) => p.number)),
+      JSON.stringify(associatedPulls.map((p) => p.number)),
+      candidates.length > 0 ? JSON.stringify(candidates) : null,
+      membershipComplete ? 1 : 0,
       checkRunId,
       incompleteReasons.length > 0 ? incompleteReasons.join(" ") : null,
       nowIso(),
@@ -470,5 +542,6 @@ export async function processMergeGroupEvent(
     outcome,
     compositionId,
     checkRunId,
+    membershipComplete,
   };
 }

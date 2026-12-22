@@ -386,8 +386,28 @@ describe("Hardening Pass 3: composition trust & completeness", () => {
         });
         return new Response(JSON.stringify({ id: postedChecks.length }), { status: 201 });
       }
+      if (url.includes("/compare/")) {
+        const commits = (commitPullsOverride ?? Object.keys(prs).map((n) => ({ number: Number(n) })))
+          .map((p) => prs[p.number]?.headSha)
+          .filter(Boolean)
+          .map((sha) => ({ sha, parents: [{ sha: "0".repeat(40) }] }));
+        return new Response(
+          JSON.stringify({ total_commits: commits.length, commits }),
+          { status: 200 },
+        );
+      }
       if (url.includes("/commits/") && url.includes("/pulls")) {
-        return new Response(JSON.stringify(commitPullsOverride ?? []), { status: 200 });
+        const list = commitPullsOverride ?? Object.entries(prs).map(([num, p]) => ({
+          number: Number(num),
+          head: { sha: p.headSha },
+        }));
+        return new Response(JSON.stringify(list), { status: 200 });
+      }
+      const prCommitsMatch = /\/pulls\/(\d+)\/commits/.exec(url);
+      if (prCommitsMatch) {
+        const p = prs[Number(prCommitsMatch[1])];
+        if (!p) return new Response("Not found", { status: 404 });
+        return new Response(JSON.stringify([{ sha: p.headSha }]), { status: 200 });
       }
       const prMatch = /\/pulls\/(\d+)$/.exec(url);
       if (prMatch) {
@@ -432,7 +452,7 @@ describe("Hardening Pass 3: composition trust & completeness", () => {
         repository: { id: repoNumericId },
         merge_group: {
           head_sha: shaPartial,
-          constituent_pulls: [{ number: 1 }, { number: 2 }],
+          base_sha: "0".repeat(40),
         },
       },
       mockFetch,
@@ -441,8 +461,9 @@ describe("Hardening Pass 3: composition trust & completeness", () => {
     expect(resPartial.status).toBe("BLOCKED");
     expect(postedChecks.at(-1)?.conclusion).toBe("action_required");
 
-    // 2. PR head SHA changed after merge-group creation -> INSUFFICIENT_EVIDENCE / BLOCKED / action_required
+    // 2. PR head SHA changed after associated-PR enumeration -> INSUFFICIENT_EVIDENCE / BLOCKED / action_required
     const shaMoved = "2".repeat(40);
+    commitPullsOverride = [{ number: 1, head: { sha: "a".repeat(40) } } as { number: number }];
     prs = {
       1: { headSha: "f".repeat(40), pages: [["src/ok.ts"]] },
     };
@@ -453,11 +474,12 @@ describe("Hardening Pass 3: composition trust & completeness", () => {
         repository: { id: repoNumericId },
         merge_group: {
           head_sha: shaMoved,
-          constituent_pulls: [{ number: 1, head_sha: "a".repeat(40) }],
+          base_sha: "0".repeat(40),
         },
       },
       mockFetch,
     );
+    commitPullsOverride = null;
     expect(resMoved.outcome).toBe("INSUFFICIENT_EVIDENCE");
     expect(resMoved.status).toBe("BLOCKED");
     expect(postedChecks.at(-1)?.conclusion).toBe("action_required");
@@ -475,7 +497,7 @@ describe("Hardening Pass 3: composition trust & completeness", () => {
       {
         action: "checks_requested",
         repository: { id: repoNumericId },
-        merge_group: { head_sha: shaPaged, constituent_pulls: [{ number: 3 }] },
+        merge_group: { head_sha: shaPaged, base_sha: "0".repeat(40) },
       },
       mockFetch,
     );
@@ -499,7 +521,7 @@ describe("Hardening Pass 3: composition trust & completeness", () => {
       {
         action: "checks_requested",
         repository: { id: repoNumericId },
-        merge_group: { head_sha: shaContractFail, constituent_pulls: [{ number: 4 }] },
+        merge_group: { head_sha: shaContractFail, base_sha: "0".repeat(40) },
       },
       mockFetch,
     );
@@ -521,7 +543,7 @@ describe("Hardening Pass 3: composition trust & completeness", () => {
       {
         action: "checks_requested",
         repository: { id: repoNumericId },
-        merge_group: { head_sha: shaEnumCap },
+        merge_group: { head_sha: shaEnumCap, base_sha: "0".repeat(40) },
       },
       mockFetch,
     );
