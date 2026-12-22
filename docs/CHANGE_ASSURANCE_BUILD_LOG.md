@@ -183,3 +183,9 @@ Base commit on `origin/main`: `bdf55cf54e882148e936a080f2927c2043ce4842`
     - `npm run typecheck`, `npm run build`, and `npm run build:managed`: **PASS**.
     - Local Docker image build: **not runnable in this sandbox because the Docker CLI is unavailable**; the prior CI failure was at the webhook-secret type errors, now fixed by the test Env declaration.
     - GitHub Actions run `51102403223`: `validate`, browser E2E, packaged runner smoke tests, Windows, and offline replay passed; the two failures were the now-addressed webhook-secret build typing failure in `Self-hosted image and npm package` and the stale three-tool OAuth assertion in `Investigation browser journeys`. A fresh complete workflow rerun is required after pushing this correction and must be inspected before considering merge.
+
+
+- **Fresh GitHub Actions verification after correction commit `9ddb902`**:
+  - Workflow run `51107485313` (`Traceyard checks`): **success**.
+  - All seven workflow jobs passed: `validate`, `Browser end-to-end tests`, `Packaged runner smoke tests`, `Self-hosted image and npm package`, `Investigation browser journeys`, `Windows tests and release build`, and `Offline browser replay on historical app builds`.
+  - The separate `Authorship` check also passed. PR #139 reports **8 successful checks, 0 failing, 0 pending**, remains open, and was not merged.
