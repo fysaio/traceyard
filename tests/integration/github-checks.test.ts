@@ -246,6 +246,13 @@ describe("GitHub check setup", () => {
     const setup = await readSuccess(
       await f.call("repository/setup", "POST", { previewKey: preview.previewKey }),
     );
+    const workflowWrite = f.remote.writes.find((w) =>
+      w.path.endsWith("/contents/.github/workflows/traceyard.yml"),
+    );
+    expect(workflowWrite?.body).toMatchObject({
+      author: { name: "Owner", email: "981+ci-owner@users.noreply.github.com" },
+      committer: { name: "Owner", email: "981+ci-owner@users.noreply.github.com" },
+    });
     expect(setup).toMatchObject({
       state: "AWAITING_MERGE",
       prUrl: "https://github.com/ci-owner/app/pull/4",
