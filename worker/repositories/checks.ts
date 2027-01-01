@@ -1,4 +1,4 @@
-import { dispatchGitHubChecks } from "./github-checks";
+import { dispatchGitHubChecks, prepareGitHubChecks } from "./github-checks";
 import { managedChecksAvailable, requestManagedCheck } from "./managed";
 import { randomId } from "../lib/crypto";
 
@@ -53,7 +53,15 @@ export async function startInitialChecks(
     }>();
   if (scanId && repo?.scan_id !== scanId) return { state: "SUPERSEDED" };
   if (!managedChecksAvailable(env)) {
-    if (!repo?.runner_enabled) return { state: "SETUP_REQUIRED" };
+    if (!repo) return { state: "SETUP_REQUIRED" };
+    if (!repo.runner_enabled) {
+      try {
+        const reconciled = await prepareGitHubChecks(env, projectId, fetcher);
+        if (reconciled.state !== "READY") return { state: reconciled.state };
+      } catch {
+        return { state: "SETUP_UNAVAILABLE" };
+      }
+    }
     // A setup merge can finish discovery after the owner's first manual Run.
     const recent = await env.DB.prepare(
       "SELECT id FROM repository_jobs WHERE project_id=? AND source='github' AND commit_sha=? AND updated_at>? LIMIT 1",
@@ -64,7 +72,7 @@ export async function startInitialChecks(
     return dispatchGitHubChecks(
       env,
       projectId,
-      "scan:" + (repo?.scan_id ?? randomId("scan")),
+      "scan:" + (repo.scan_id ?? randomId("scan")),
       fetcher,
     );
   }
