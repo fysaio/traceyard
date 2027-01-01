@@ -189,6 +189,144 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
         };
       }
     };
+  async function resolveInitializationState(
+    projectId: string,
+    snapshotInfo: { exists: boolean; commitSha: string | null },
+  ) {
+    const repo = await c.env.DB.prepare(
+      "SELECT full_name,commit_sha,runner_enabled,check_setup_state,setup_pr_url,check_setup_error FROM project_repositories WHERE project_id=?",
+    )
+      .bind(projectId)
+      .first<{
+        full_name: string;
+        commit_sha: string | null;
+        runner_enabled: number;
+        check_setup_state: string;
+        setup_pr_url: string | null;
+        check_setup_error: string | null;
+      }>();
+    const latestJob = await c.env.DB.prepare(
+      "SELECT id,status,phase,commit_sha,updated_at FROM repository_jobs WHERE project_id=? ORDER BY updated_at DESC LIMIT 1",
+    )
+      .bind(projectId)
+      .first<{
+        id: string;
+        status: string;
+        phase: string;
+        commit_sha: string | null;
+        updated_at: string;
+      }>();
+    const latestDispatch = await c.env.DB.prepare(
+      "SELECT state,runner_id,updated_at FROM github_check_dispatches WHERE project_id=? ORDER BY updated_at DESC LIMIT 1",
+    )
+      .bind(projectId)
+      .first<{ state: string; runner_id: string | null; updated_at: string }>();
+    const boundJob = latestDispatch?.runner_id
+      ? await c.env.DB.prepare(
+          "SELECT status,phase,commit_sha,updated_at FROM repository_jobs WHERE project_id=? AND id=? LIMIT 1",
+        )
+          .bind(projectId, latestDispatch.runner_id)
+          .first<{ status: string; phase: string; commit_sha: string | null; updated_at: string }>()
+      : null;
+    const latestIndex = await c.env.DB.prepare(
+      "SELECT snapshot_id,commit_sha,complete,created_at FROM repository_indexes WHERE project_id=? ORDER BY created_at DESC LIMIT 1",
+    )
+      .bind(projectId)
+      .first<{ snapshot_id: string; commit_sha: string | null; complete: number; created_at: string }>();
+
+    const repositoryUrl = origin + "/repositories/" + encodeURIComponent(projectId);
+    const setupPrUrl = repo?.setup_pr_url ?? null;
+    const currentCommitSha = repo?.commit_sha ?? null;
+    const snapshotCommitSha = snapshotInfo.commitSha;
+    const snapshotStale = Boolean(
+      snapshotInfo.exists &&
+        snapshotCommitSha &&
+        currentCommitSha &&
+        snapshotCommitSha !== currentCommitSha,
+    );
+
+    // Prefer the newest job record; use dispatch state only for pre-bind pending/unconfirmed states.
+    const effectiveJob =
+      boundJob && (!latestJob || boundJob.updated_at >= latestJob.updated_at)
+        ? boundJob
+        : latestJob;
+    const dispatchNewerThanJob =
+      Boolean(latestDispatch) &&
+      (!effectiveJob || latestDispatch!.updated_at >= effectiveJob.updated_at);
+
+    let status:
+      | "READY"
+      | "RUNNING"
+      | "QUEUED"
+      | "AWAITING_MERGE"
+      | "FAILED"
+      | "STALE"
+      | "READY_TO_DISPATCH"
+      | "SETUP_REQUIRED";
+    let nextAction: string;
+
+    if (snapshotInfo.exists && !snapshotStale) {
+      status = "READY";
+      nextAction = "System snapshot is available for graph queries and change assessments.";
+    } else if (effectiveJob?.status === "RUNNING") {
+      status = "RUNNING";
+      nextAction = "Wait for the active Traceyard runner job to complete its index upload.";
+    } else if (
+      effectiveJob?.status === "QUEUED" ||
+      (dispatchNewerThanJob &&
+        (latestDispatch?.state === "DISPATCHING" || latestDispatch?.state === "QUEUED"))
+    ) {
+      status = "QUEUED";
+      nextAction = "Wait for the queued GitHub Actions check to start and upload the index.";
+    } else if (snapshotStale) {
+      status = "STALE";
+      nextAction = `System snapshot is at ${snapshotCommitSha!.slice(0, 12)}, behind repository commit ${currentCommitSha!.slice(0, 12)}. Run checks at ${repositoryUrl} or push to refresh the snapshot.`;
+    } else if (
+      effectiveJob?.status === "STALE" ||
+      (dispatchNewerThanJob &&
+        (latestDispatch?.state === "UNCONFIRMED" || latestDispatch?.state === "UNKNOWN"))
+    ) {
+      status = "STALE";
+      nextAction = `The previous check dispatch became stale before completing. Retry from ${repositoryUrl}.`;
+    } else if (
+      effectiveJob?.status === "FAILED" ||
+      effectiveJob?.status === "CANCELLED" ||
+      repo?.check_setup_state === "FAILED" ||
+      (latestIndex && !latestIndex.complete)
+    ) {
+      status = "FAILED";
+      nextAction =
+        repo?.check_setup_error ??
+        `Previous check or index upload did not complete. Retry from ${repositoryUrl}.`;
+    } else if (repo?.check_setup_state === "AWAITING_MERGE") {
+      status = "AWAITING_MERGE";
+      nextAction = setupPrUrl
+        ? `Review and merge the setup pull request (${setupPrUrl}) on GitHub to enable indexing.`
+        : "Review and merge the pending Traceyard setup pull request on GitHub.";
+    } else if (repo?.runner_enabled) {
+      status = "READY_TO_DISPATCH";
+      nextAction = `Workflow is enabled, but no snapshot exists yet. Run checks at ${repositoryUrl} or push to the default branch.`;
+    } else {
+      status = "SETUP_REQUIRED";
+      nextAction = `Open ${repositoryUrl} to review and create the Traceyard workflow setup PR.`;
+    }
+
+    return {
+      status,
+      repository: repo?.full_name ?? null,
+      indexedCommit: currentCommitSha,
+      snapshotCommitSha,
+      currentCommitSha,
+      stale: snapshotStale,
+      runnerEnabled: Boolean(repo?.runner_enabled),
+      setupPrUrl,
+      latestJobStatus: effectiveJob?.status ?? null,
+      latestDispatchState: latestDispatch?.state ?? null,
+      indexComplete: latestIndex ? Boolean(latestIndex.complete) : null,
+      nextAction,
+      browserUrl: repositoryUrl,
+    };
+  }
   server.registerTool(
     "investigate",
     {
@@ -284,17 +422,33 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
         "investigations:read",
         async (principal) => {
           if (args.section === "capabilities") {
-            const repository = await c.env.DB.prepare(
-              "SELECT full_name,commit_sha FROM project_repositories WHERE project_id=?",
-            )
-              .bind(principal.projectId)
-              .first<{ full_name: string; commit_sha: string | null }>();
+            let snapshotInfo: { exists: boolean; commitSha: string | null } = {
+              exists: false,
+              commitSha: null,
+            };
+            try {
+              const snap = await getSystemSnapshot(
+                c.env.DB,
+                principal.userId,
+                undefined,
+                principal.projectId,
+              );
+              snapshotInfo = {
+                exists: true,
+                commitSha: snap.repositories[0]?.commitSha ?? null,
+              };
+            } catch {
+              /* No snapshot stored yet. */
+            }
+            const initialization = await resolveInitializationState(principal.projectId, snapshotInfo);
             return result(
               {
                 projectId: principal.projectId,
-                repository: repository?.full_name ?? null,
-                indexedCommit: repository?.commit_sha ?? null,
+                repository: initialization.repository,
+                indexedCommit: initialization.indexedCommit,
                 status: "AVAILABLE",
+                snapshotStatus: initialization.status,
+                initialization,
                 summary:
                   "Run focused Vitest, Jest, or Pytest tests. Pytest accepts a file and an optional exact case selector. Eligible Vitest recordings support network-disabled replay on Linux Docker executors.",
                 scopes: principal.scopes,
@@ -539,13 +693,31 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
             undefined,
             selected.projectId,
           );
+          const snapshotCommitSha =
+            (
+              snapshotSummary?.repositories as
+                | Array<{ commitSha?: string | null }>
+                | undefined
+            )?.[0]?.commitSha ?? null;
+          const initialization = await resolveInitializationState(selected.projectId, {
+            exists: Boolean(snapshotSummary),
+            commitSha: snapshotCommitSha,
+          });
+          const contextStatus = !snapshotSummary
+            ? "NO_SNAPSHOT"
+            : initialization.status === "STALE"
+              ? "STALE"
+              : "READY";
           return result(
             {
-              status: snapshotSummary ? "READY" : "NO_SNAPSHOT",
-              summary: snapshotSummary
-                ? `Snapshot ${String(snapshotSummary.snapshotId)} covers ${contracts.length} registered contract(s).`
-                : `No system snapshot stored yet; ${contracts.length} registered contract(s).`,
+              status: contextStatus,
+              summary: !snapshotSummary
+                ? `No system snapshot stored yet (${initialization.status}); ${contracts.length} registered contract(s).`
+                : contextStatus === "STALE"
+                  ? `Snapshot ${String(snapshotSummary.snapshotId)} is stale (${snapshotCommitSha?.slice(0, 12)} vs ${initialization.currentCommitSha?.slice(0, 12)}); ${contracts.length} registered contract(s).`
+                  : `Snapshot ${String(snapshotSummary.snapshotId)} covers ${contracts.length} registered contract(s).`,
               snapshot: snapshotSummary,
+              ...(contextStatus !== "READY" ? { initialization } : {}),
               contracts: contracts.slice(0, 20).map((ctr) => ({
                 contractId: ctr.contractId,
                 name: ctr.name,
