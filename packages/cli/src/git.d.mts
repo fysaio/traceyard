@@ -3,7 +3,19 @@ export function repositoryRoot(cwd: string): Promise<string | null>;
 export function resolveCommit(repo: string, ref: string): Promise<string | null>;
 export function changedFiles(repo: string, from: string, to: string): Promise<string[]>;
 export function hasUncommittedChanges(repo: string): Promise<boolean>;
+export function parseGitHubRemoteUrl(url: string): string | null;
 export function githubRepository(repo: string): Promise<string | null>;
+export function inspectGitRemotes(repo: string): Promise<{
+  remotes: Array<{ name: string; url: string; githubRepository: string | null }>;
+  githubRepositories: string[];
+  selectedRepository: string | null;
+  ambiguous: boolean;
+  nonGitHubOnly: boolean;
+}>;
+export function isCommitPushed(
+  repo: string,
+  commit: string,
+): Promise<{ pushed: boolean | null; remoteBranches: string[] }>;
 export function headCommit(repo: string): Promise<string | null>;
 export function showFile(repo: string, commit: string | null, path: string): Promise<string | null>;
 export interface WorktreeSnapshot {

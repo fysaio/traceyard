@@ -35,7 +35,12 @@ import {
   verifyVerdict,
 } from "./verdicts.mjs";
 import { VERSION } from "./version.mjs";
-import { formatSetupResult, setupTraceyard } from "./setup.mjs";
+import {
+  diagnoseSetup,
+  formatSetupResult,
+  setupTraceyard,
+  uninstallTraceyard,
+} from "./setup.mjs";
 import { discoverRepository } from "../../core/src/capabilities.mjs";
 import {
   appendWorkflowExecution,
@@ -46,13 +51,16 @@ import {
   workflowReferenceIsValid,
 } from "./workflow.mjs";
 
-const HELP = `traceyard ${VERSION}: prove a failing test is fixed, on your machine.
+const HELP = `traceyard ${VERSION}: unified local and hosted verification for coding agents.
 
 Usage:
-  traceyard setup [--agent <name|auto|all>]                    Add TraceYard guidance to personal agent instructions
-  traceyard discover                                      Describe repository capabilities without executing code
-  traceyard plan [--base <sha>]                            Persist a bounded change-aware plan for the current tree
-  traceyard run [check-id] [--plan <workflow-id>]          Run one supported test from the current plan
+  traceyard setup [--agent <name|auto|all>] [--local-only]     Configure agents, MCP, and hosted GitHub auth
+  traceyard doctor [--repo <dir>]                              Verify local & hosted integrations and diagnostics
+  traceyard uninstall [--agent <name|all>] [--keep-auth]       Remove Traceyard MCP/rules and revoke credentials
+  traceyard auth <status|login|logout>                         Manage hosted GitHub OAuth credentials
+  traceyard discover                                           Describe repository capabilities without executing code
+  traceyard plan [--base <sha>]                                Persist a bounded change-aware plan for the current tree
+  traceyard run [check-id] [--plan <workflow-id>]              Run one supported test from the current plan
   traceyard repro [test] [--at <sha> | --from <actions-url>]   Rerun the failing test at the exact commit
   traceyard check [test]                                       Run the test against your working tree
   traceyard verify [test] [--before <sha>] [--after <sha>]     Failed before, passes now, test untouched
@@ -60,7 +68,7 @@ Usage:
   traceyard explain [evidence] [--failure <n>]                 The failure, where it happened, and the source there
   traceyard inspect [evidence] [--offset <n>] [--limit <n>] [--surface-offset <n>]    Inspect logs or page workflow surfaces
   traceyard receipt [id]                                       Show the latest (or a given) receipt
-  traceyard mcp                                                Serve these tools to coding agents over MCP (stdio)
+  traceyard mcp                                                Serve unified local + hosted tools over MCP (stdio)
 
 Options:
   --case <name>      Pytest case to run, e.g. TestCart::test_total
@@ -69,13 +77,18 @@ Options:
   --fetch            Allow git to fetch a commit that isn't in this clone
   --install          Install dependencies in your working tree if they're missing (check)
   --fresh            Ignore cached results for the same commit and test
-  --timeout <sec>    Time limit for one test run (default 180)
+  --timeout <sec>    Time limit for one run or OAuth callback (default 180)
   --repo <dir>       Repository to use (default: current directory)
   --base <sha>       Base commit for plan (defaults to the last commit or its parent)
   --plan <id>        Select a persisted workflow plan for run or inspect
   --surface-offset <n>  Page affected surfaces in workflow inspection
   --surface-limit <n>   Number of affected surfaces to return (maximum 20)
   --agent <name>     Setup target: claude, codex, antigravity, cursor, all, or auto
+  --origin <url>     Hosted Traceyard server URL (default: https://traceyard.pilotsaviour229.workers.dev)
+  --local-only       Skip hosted GitHub OAuth during setup
+  --no-browser       Print the authorization URL instead of opening a browser
+  --reauth           Force fresh hosted GitHub OAuth during setup
+  --keep-auth        Keep stored hosted credentials during uninstall
   -h, --help         Show this help
   -v, --version      Show the version
 
@@ -102,6 +115,11 @@ const options = {
   timeout: { type: "string" },
   repo: { type: "string" },
   agent: { type: "string" },
+  origin: { type: "string" },
+  "local-only": { type: "boolean", default: false },
+  "no-browser": { type: "boolean", default: false },
+  reauth: { type: "boolean", default: false },
+  "keep-auth": { type: "boolean", default: false },
   help: { type: "boolean", short: "h", default: false },
   version: { type: "boolean", short: "v", default: false },
 };
@@ -301,21 +319,137 @@ export async function main(argv, io = defaultIo(), { env = process.env, fetcher 
   if (command === "setup") {
     if (rest.length)
       return emit(usageResult("traceyard setup takes no positional arguments.", "setup"), values.json, io);
+    const allowedSetupFlags = new Set(["json", "agent", "repo", "origin", "local-only", "no-browser", "reauth", "timeout"]);
     const invalid = Object.entries(parsedValues).find(
-      ([key, value]) => !["json", "agent"].includes(key) && value !== false && value !== undefined,
+      ([key, value]) => !allowedSetupFlags.has(key) && value !== false && value !== undefined,
     )?.[0];
     if (invalid)
       return emit(usageResult(`--${invalid} doesn't apply to traceyard setup.`, "setup"), values.json, io);
-    const result = await setupTraceyard({ agent: values.agent ?? "auto", env });
+    const timeoutSec = values.timeout === undefined ? 180 : Number(values.timeout);
+    if (!Number.isInteger(timeoutSec) || timeoutSec < 1 || timeoutSec > 600) {
+      return emit(usageResult("--timeout must be an integer between 1 and 600 seconds.", "setup"), values.json, io);
+    }
+    const result = await setupTraceyard({
+      agent: values.agent ?? "auto",
+      repo: values.repo,
+      origin: values.origin,
+      hostedAuth: parsedValues["local-only"] ? "skip" : parsedValues.reauth ? "force" : "auto",
+      openBrowser: !parsedValues["no-browser"],
+      timeoutMs: timeoutSec * 1000,
+      onAuthorizationUrl: ({ url, opened }) => {
+        if (!values.json) {
+          io.stderr(
+            opened
+              ? `Opening browser for GitHub authorization:\n  ${url}`
+              : `Open this URL in your browser to authorize Traceyard with GitHub:\n  ${url}`,
+          );
+        }
+      },
+      env,
+      fetcher,
+    });
     io.stdout(values.json ? JSON.stringify(result) : formatSetupResult(result));
     return result.exitCode;
   }
+  if (command === "doctor") {
+    if (rest.length)
+      return emit(usageResult("traceyard doctor takes no positional arguments.", "doctor"), values.json, io);
+    const result = await diagnoseSetup({ repo: values.repo, origin: values.origin, env, fetcher });
+    if (values.json) {
+      io.stdout(JSON.stringify(result));
+    } else {
+      const lines = [
+        `Traceyard doctor: ${result.status}`,
+        `Origin: ${result.origin}`,
+        `Repository: ${result.repository.detected ? `${result.repository.root}${result.repository.selectedRepository ? ` (${result.repository.selectedRepository})` : ""}` : "none"}`,
+        `Local MCP: ${result.localMcp.ok ? `ok (${result.localMcp.toolCount} tools)` : `failed (${result.localMcp.error})`}`,
+        `Hosted: ${result.hosted.status} — ${result.hosted.summary}`,
+      ];
+      for (const a of result.agents) {
+        if (a.detected || a.mcpConfigured || a.instructionConfigured || a.mcpError) {
+          lines.push(
+            `  ${a.agent}: detected=${a.detected}, mcp=${a.mcpError ? `error(${a.mcpError})` : a.mcpConfigured}, instructions=${a.instructionConfigured}`,
+          );
+        }
+      }
+      io.stdout(lines.join("\n"));
+    }
+    return result.exitCode;
+  }
+  if (command === "uninstall" || command === "disconnect") {
+    if (rest.length)
+      return emit(usageResult(`traceyard ${command} takes no positional arguments.`, command), values.json, io);
+    const result = await uninstallTraceyard({
+      agent: values.agent ?? "all",
+      revokeHosted: !parsedValues["keep-auth"],
+      origin: values.origin,
+      env,
+      fetcher,
+    });
+    io.stdout(values.json ? JSON.stringify(result) : `Traceyard ${command}: ${result.status}\n${result.summary}`);
+    return result.exitCode;
+  }
+  if (command === "auth") {
+    const sub = rest[0] ?? "status";
+    if (rest.length > 1 || !["status", "login", "logout"].includes(sub)) {
+      return emit(usageResult("Usage: traceyard auth <status|login|logout>", "auth"), values.json, io);
+    }
+    const { loginWithOAuth, revokeStoredAuth } = await import("./auth.mjs");
+    const { createCredentialStore, normalizeOrigin } = await import("./credentials.mjs");
+    const { probeHostedCapabilities } = await import("./hosted-mcp.mjs");
+    const { inspectRepositoryContext } = await import("./routing.mjs");
+    const targetOrigin = normalizeOrigin(values.origin, env);
+    const store = createCredentialStore({ env });
+    if (sub === "logout") {
+      const res = await revokeStoredAuth({ origin: targetOrigin, env, store, fetcher });
+      const out = { command: "auth", action: "logout", status: "DISCONNECTED", ...res };
+      io.stdout(values.json ? JSON.stringify(out) : `Signed out of ${targetOrigin}.`);
+      return EXIT.OK;
+    }
+    if (sub === "login") {
+      const timeoutSec = values.timeout === undefined ? 180 : Number(values.timeout);
+      const creds = await loginWithOAuth({
+        origin: targetOrigin,
+        env,
+        store,
+        fetcher,
+        timeoutMs: timeoutSec * 1000,
+        openBrowser: !parsedValues["no-browser"],
+        onAuthorizationUrl: ({ url, opened }) => {
+          if (!values.json) {
+            io.stderr(opened ? `Opening browser: ${url}` : `Open in browser: ${url}`);
+          }
+        },
+      });
+      const out = {
+        command: "auth",
+        action: "login",
+        status: "AUTHENTICATED",
+        origin: targetOrigin,
+        backend: creds.backend,
+        expiresAt: creds.expiresAt,
+      };
+      io.stdout(values.json ? JSON.stringify(out) : `Authenticated with ${targetOrigin} (${creds.backend}).`);
+      return EXIT.OK;
+    }
+    const repoCtx = await inspectRepositoryContext(values.repo ? resolve(values.repo) : process.cwd());
+    const probe = await probeHostedCapabilities({
+      origin: targetOrigin,
+      repository: repoCtx.selectedRepository,
+      env,
+      store,
+      fetcher,
+    });
+    const out = { command: "auth", action: "status", ...probe };
+    io.stdout(values.json ? JSON.stringify(out) : `${probe.status}: ${probe.summary}${probe.browserUrl ? `\n${probe.browserUrl}` : ""}`);
+    return EXIT.OK;
+  }
   if (values.agent !== undefined)
-    return emit(usageResult("--agent applies only to traceyard setup.", knownCommand(command)), values.json, io);
+    return emit(usageResult("--agent applies only to traceyard setup or uninstall.", knownCommand(command)), values.json, io);
   if (command === "mcp") {
     if (rest.length) return emit(usageResult("traceyard mcp takes no arguments.", null), false, io);
     const { serveMcp } = await import("./mcp.mjs");
-    await serveMcp({ repo: values.repo, env, fetcher });
+    await serveMcp({ repo: values.repo, env, fetcher, origin: values.origin });
     return EXIT.OK;
   }
   if (rest.length > 1)

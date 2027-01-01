@@ -1,44 +1,51 @@
 # Connect a coding agent
 
-## Local MCP
+## Unified one-command setup
 
-Run `npx traceyard mcp` to give an agent nine local tools—`discover`, `plan`, `run`, `reproduce`, `check`, `verify`, `guard`, `explain`, and `inspect`—on the same machine as the repository. The local server uses stdio, does not require a TraceYard account, and does not upload local edits. Setup examples for Claude Code, Cursor, Copilot, and Codex are in the [CLI guide](CLI.md#coding-agents-mcp).
-
-`discover` is read-only and returns the same versioned capability profile as `traceyard discover`. It reports package/workspace boundaries, scripts, candidate adapters, policy and CI hints, prerequisites, and explicit limitations without executing repository code or presenting static analysis as runtime proof.
-
-`reproduce`, `check`, and `verify` responses include a compact `claim` with the evidence `state`, `claim`, `scope`, `source`, and `commit` (plus a short `worktree` fingerprint for `check`), and any run-specific `limitations`. When a response is shortened to fit `outputChars`, the claim is never removed; only its limitations shrink, down to one. Local claims are always `LOCAL_PROVISIONAL` and `FOCUSED`. The full envelope is available from `traceyard <command> --json` and in the receipt.
-
-## Hosted MCP
-
-The hosted server is available at `https://traceyard.pilotsaviour229.workers.dev/mcp` using Streamable HTTP with OAuth. In the hosted TraceYard UI, open **Agents** at `/agents` and choose the client setup instructions. **Agents** is the current workspace page; “connection” may describe OAuth state, but it is not the current navigation label.
-
-Hosted MCP exposes a different tool set from local MCP:
-
-| Server                | Tools                                                         | Access and inputs                                                                            |
-| --------------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| Local `traceyard mcp` | `discover`, `plan`, `run`, `reproduce`, `check`, `verify`, `guard`, `explain`, `inspect` | Local repository path; no account or project authorization.                                  |
-| Hosted `/mcp`         | `investigate`, `inspect`, `verify`                            | OAuth, an approved repository/project, pushed commits, and hosted investigation identifiers. |
-
-### Authorization and project selection
-
-1. Add the hosted server to your MCP client and complete GitHub sign-in in the browser.
-2. Call `inspect` with `section: "capabilities"` first. If the response is `PROJECT_ACCESS_REQUIRED`, open the supplied browser URL and approve access to the intended repository/project. If the response is `PROJECT_SELECTION_REQUIRED`, pass the returned `projectId` or select the requested project in the client.
-3. Use `investigate`, `inspect`, and `verify` only after authorization. Hosted execution checks pushed commits; local uncommitted edits are not uploaded.
-
-A concrete hosted flow is:
-
-```text
-investigate({ mode: "execute", testPath: "tests/checkout-retry.test.ts", commit: "<40-character-failing-sha>", projectId: "<approved-project-id>" })
-inspect({ section: "evidence", investigationId: "<investigation-id>", evidenceId: "<evidence-id>" })
-verify({ investigationId: "<investigation-id>", commit: "<40-character-candidate-sha>" })
+```bash
+npx -y traceyard setup
 ```
 
-For an exact Pytest run, include `mode: "execute"`, `testPath`, the failing full SHA, and a `testCase` such as `TestCheckout::test_total[wallet]`. The selector excludes the file path. [Python package setup](CI_TEST_EVIDENCE.md#rerun-a-pytest-failure).
+`npx -y traceyard setup` configures your coding agent automatically with the unified `traceyard` MCP server (`npx -y traceyard mcp`), initiates GitHub OAuth (PKCE `S256`) for hosted capabilities, and verifies both local and hosted connections.
 
-After `verify`, poll hosted `inspect` with `section: "verification"` and the verification ID. The result references both evidence sets. Hosted `investigate`/`verify` apply to the recorded test and conditions, not to application-wide correctness. The verification also carries `evidence`, the same versioned envelope, and its compact `claim` survives shortening. Hosted claims are `HOSTED_UNATTESTED` and `FOCUSED`: they bind the exact candidate commit, but the runner that reported them is not yet attested, so `FOCUSED_PASS` is not a merge approval. `FOCUSED_PASS` appears only when the verdict is `PASSED`; every other verdict, including `REVIEW_TEST_CHANGES` and an incomplete comparison, is `INCONCLUSIVE` or `FAILED`.
+You do not need to configure separate local and hosted MCP servers or manually edit JSON/TOML files.
 
-In Antigravity, copy the setup request from the **Agents** page, or add the MCP URL as `serverUrl` in the existing `mcpServers` configuration. Open **Customizations → Installed → MCP Servers** and select **Authenticate**.
+## How unified routing works
 
-Hosted project approvals are account-wide for the agent, while each approval controls which repository it can access. Use the Agents access controls to remove an approval or disconnect the agent. POST requests return tool results; authenticated GET requests open a server-sent event stream with a heartbeat every 15 seconds.
+`traceyard mcp` acts as a unified MCP facade with a deterministic capability router:
 
-[Repository setup](REPOSITORY_SETUP.md) · [Interaction replay](REPLAY.md) · [Changelog](../CHANGELOG.md)
+| Capability / Task | Execution | Trust Level | Requirements |
+| --- | --- | --- | --- |
+| `discover` | Local + Hosted status | Observational | Local Git repo (hosted status optional) |
+| `plan`, `run`, `check` | Local | `LOCAL_PROVISIONAL` | Local working tree; no account required |
+| `reproduce`, `verify` (local), `guard`, `explain` | Local | `LOCAL_PROVISIONAL` | Local Git commits; no account required |
+| `inspect` (local `workflowId`, `receiptId`, `ev_*`) | Local | `LOCAL_PROVISIONAL` | Local `.traceyard/` artifacts |
+| `investigate`, `verify` (with `investigationId`), `inspect` (with `investigationId`/`section`) | Hosted (`/mcp`) | `HOSTED_UNATTESTED` | GitHub OAuth, approved repository, pushed commits |
+| `assurance_context`, `query_system_graph`, `get_contracts`, `assess_change`, `get_assessment`, `propose_contract`, `request_validation` | Hosted (`/mcp`) | `HOSTED_UNATTESTED` | GitHub OAuth, approved repository |
+| `route` | Local router | Deterministic | Evaluates execution target & prerequisites |
+
+### Isolation and assurance guarantees
+
+- **Local works offline**: Local tools run on your machine without a Traceyard account and are never blocked if hosted authentication is pending or the network is unavailable.
+- **No silent uploads**: Uncommitted local changes are never uploaded to hosted Traceyard. Hosted execution (`investigate` with `mode: "execute"|"replay"`, hosted `verify`) requires a pushed commit SHA.
+- **No silent downgrades**: Hosted operations never silently fall back to local execution with weaker guarantees, and local `LOCAL_PROVISIONAL` evidence never satisfies `HOSTED_UNATTESTED` or `HOSTED_ATTESTED` requirements.
+- **Explicit repository authorization**: Hosted connections use GitHub OAuth with PKCE (`S256`) and require explicit per-repository approval at `/oauth/connections`. Ambiguous Git remotes (for example, fork + upstream) are surfaced explicitly rather than guessed.
+
+## When hosted access is unavailable
+
+If hosted authentication is not yet completed or the repository is not yet approved:
+
+- Local tools (`discover`, `plan`, `run`, `reproduce`, `check`, `verify`, `guard`, `explain`, `inspect`) remain immediately usable.
+- Calling a hosted tool returns a structured `HOSTED_AUTH_REQUIRED` or `PROJECT_ACCESS_REQUIRED` response with the exact next step (`npx -y traceyard setup` or the browser authorization URL).
+
+## Diagnostics and disconnecting
+
+- Check configuration, local MCP health, and hosted authorization: `npx -y traceyard doctor`
+- Manage hosted auth directly: `npx -y traceyard auth status`, `npx -y traceyard auth login`, `npx -y traceyard auth logout`
+- Disconnect and remove Traceyard configuration cleanly (preserving all other MCP servers and user rules): `npx -y traceyard uninstall`
+
+## Direct hosted MCP endpoint (optional)
+
+For browser/cloud clients that connect directly over Streamable HTTP without the local CLI, the hosted server remains available at `https://traceyard.pilotsaviour229.workers.dev/mcp` using Streamable HTTP with OAuth.
+
+[CLI guide](CLI.md) · [Repository setup](REPOSITORY_SETUP.md) · [Interaction replay](REPLAY.md) · [Changelog](../CHANGELOG.md)

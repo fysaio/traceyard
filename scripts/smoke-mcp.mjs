@@ -15,20 +15,33 @@ const fixture = await mkdtemp(join(tmpdir(), "traceyard-mcp-smoke-"));
 const git = (...args) => execFileSync("git", ["-C", fixture, ...args], { encoding: "utf8" }).trim();
 await writeFile(
   join(fixture, "package.json"),
-  JSON.stringify({ name: "traceyard-smoke-fixture", version: "1.0.0", scripts: { test: "vitest run" } }, null, 2) + "\n",
+  JSON.stringify(
+    { name: "traceyard-smoke-fixture", version: "1.0.0", scripts: { test: "vitest run" } },
+    null,
+    2,
+  ) + "\n",
 );
 await writeFile(
   join(fixture, "package-lock.json"),
-  JSON.stringify({
-    name: "traceyard-smoke-fixture",
-    version: "1.0.0",
-    lockfileVersion: 3,
-    requires: true,
-    packages: { "": { name: "traceyard-smoke-fixture", version: "1.0.0", scripts: { test: "vitest run" } } },
-  }, null, 2) + "\n",
+  JSON.stringify(
+    {
+      name: "traceyard-smoke-fixture",
+      version: "1.0.0",
+      lockfileVersion: 3,
+      requires: true,
+      packages: {
+        "": { name: "traceyard-smoke-fixture", version: "1.0.0", scripts: { test: "vitest run" } },
+      },
+    },
+    null,
+    2,
+  ) + "\n",
 );
 await writeFile(join(fixture, "value.js"), "export const value = 1;\n");
-await writeFile(join(fixture, "value.test.js"), "import { value } from './value.js';\nvoid value;\n");
+await writeFile(
+  join(fixture, "value.test.js"),
+  "import { value } from './value.js';\nvoid value;\n",
+);
 git("init", "-q");
 git("config", "user.name", "Traceyard smoke");
 git("config", "user.email", "traceyard-smoke@example.invalid");
@@ -47,13 +60,22 @@ try {
   );
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map((tool) => tool.name).sort(), [
+    "assess_change",
+    "assurance_context",
     "check",
     "discover",
     "explain",
+    "get_assessment",
+    "get_contracts",
     "guard",
     "inspect",
+    "investigate",
     "plan",
+    "propose_contract",
+    "query_system_graph",
     "reproduce",
+    "request_validation",
+    "route",
     "run",
     "verify",
   ]);

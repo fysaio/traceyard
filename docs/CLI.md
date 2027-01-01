@@ -15,27 +15,37 @@ traceyard guard                                 # rerun the test; exit 0 if stil
 traceyard receipt                               # Markdown you can paste into the PR
 ```
 
-Coding agents get the core evidence commands as MCP tools with `traceyard mcp`; the MCP server has its own seven-tool surface and does not expose every CLI command such as `receipt`. See [Coding agents](#coding-agents-mcp).
+Coding agents get the unified local and hosted tool surface through `traceyard mcp` (and `npx -y traceyard setup` configures it automatically); it does not expose CLI-only formatting commands such as `receipt`. See [Coding agents](#coding-agents-mcp).
 
 Released use is `npx traceyard@0.1.1` (or `npx traceyard` when you intentionally want the current latest). From a checkout, after `npm ci` and with Node.js 22.12.0 or newer, use `node packages/cli/bin/traceyard.mjs` for development.
 
-## One-prompt setup
+## One-command setup
 
-Give your coding agent this prompt:
+Run one command (or ask your coding agent to run it):
 
-```text
-Get TraceYard working in this repository. Run `npx -y traceyard setup`, follow what it prints, then tell me what you can run here.
+```bash
+npx -y traceyard setup
 ```
 
-`traceyard setup` adds a short automatic-use rule to personal global instructions. It is idempotent, preserves other instruction text and settings, and does not modify repository files or MCP server configuration. It can run outside a Git repository and does not require a TraceYard account.
+`traceyard setup` orchestrates the complete local and hosted onboarding flow:
 
-File-backed targets are Claude Code (`~/.claude/CLAUDE.md`, or `CLAUDE_CONFIG_DIR`), Codex (`$CODEX_HOME/AGENTS.override.md` when non-empty, otherwise `$CODEX_HOME/AGENTS.md`; default `~/.codex`), and Antigravity (`~/.gemini/AGENTS.md`). These paths follow the [Claude Code](https://code.claude.com/docs/en/claude-directory), [Codex](https://learn.chatgpt.com/docs/agent-configuration/agents-md), and [Antigravity](https://antigravity.google/docs/rules/) documentation. `--agent auto` selects a target only when exactly one of these documented file-backed directories exists; otherwise specify `--agent claude`, `codex`, or `antigravity`, or use `--agent all`.
+1. **Agent & repository discovery**: Automatically detects all installed supported coding agents (`claude`, `codex`, `antigravity`, `cursor`), inspects the local Git repository and GitHub remotes, and checks existing credentials.
+2. **Local MCP & instruction setup**: Automatically registers the unified `traceyard` MCP server (`npx -y traceyard mcp`) in each detected agent's configuration while preserving all existing servers and settings, and writes concise operational instructions to personal global instruction files (`~/.claude/CLAUDE.md`, `$CODEX_HOME/AGENTS.override.md` or `AGENTS.md`, `~/.gemini/AGENTS.md`).
+3. **Local verification**: Boots the local MCP server and verifies tool discovery immediately. Local tools work without an account or network access.
+4. **Hosted GitHub OAuth & repository authorization**: Unless `--local-only` is passed, initiates a PKCE (`S256`) OAuth flow with dynamic client registration against `https://traceyard.pilotsaviour229.workers.dev` (or `--origin <url>`), opens the browser (or prints the URL with `--no-browser`), and verifies project authorization for the current GitHub repository. If repository access is not yet approved, setup returns `LOCAL_READY` with the exact browser URL to approve the repository while keeping all local tools usable.
 
-Cursor User Rules are configured in Cursor's app under Customize → Rules. The [Cursor documentation](https://cursor.com/docs/rules) does not describe a supported local file or CLI writer. Select `--agent cursor` to print the exact rule and UI path; setup returns `MANUAL_REQUIRED` and does not guess a settings-file format or edit project rules. Cursor therefore has a manual setup step.
+Setup is idempotent and never modifies repository files.
 
-### `traceyard setup [--agent <name|auto|all>]`
+If multiple agents are installed, `--agent auto` (the default) configures all detected integrations. Pass `--agent claude|codex|antigravity|cursor|all` (or comma-separated names) to override. For Cursor, `setup` configures `~/.cursor/mcp.json` automatically and prints the User Rules text for `Customize → Rules → User Rules` (Cursor does not document a file-backed User Rules writer).
 
-Adds or updates the managed instruction block for a selected agent. Supported names are `claude`, `codex`, `antigravity`, and `cursor`; `all` configures the three file-backed targets and prints the Cursor manual step. Use `--json` for a structured result. Start a new agent session to load changed global instructions.
+### `traceyard setup`, `doctor`, `auth`, and `uninstall`
+
+- `traceyard setup [--agent <name|auto|all>] [--local-only] [--no-browser] [--reauth] [--origin <url>] [--timeout <sec>]`: Configure agents, MCP, and hosted GitHub OAuth.
+- `traceyard doctor [--repo <dir>] [--origin <url>]`: Verify agent MCP configurations, instruction blocks, local MCP startup, repository remotes, and hosted authentication/project status without modifying files.
+- `traceyard auth <status|login|logout> [--origin <url>]`: Inspect hosted authentication and repository authorization status, sign in, or revoke and delete stored credentials.
+- `traceyard uninstall [--agent <name|all>] [--keep-auth]` (alias `disconnect`): Cleanly remove only Traceyard's MCP server entries and managed instruction blocks while preserving all unrelated user configuration, and revoke stored hosted OAuth credentials unless `--keep-auth` is passed.
+
+Credentials are stored in the operating system's secure credential store when available (macOS Keychain via `security`, Linux Secret Service via `secret-tool`) with an atomic `0600` file fallback at `$XDG_CONFIG_HOME/traceyard/credentials.json` (`~/.config/traceyard/credentials.json`). Tokens are never printed to stdout/stderr or exposed to the coding agent.
 
 ### `traceyard discover`
 
@@ -110,23 +120,23 @@ Receipts have trust level `local`: they record what ran on this machine. Signed 
 
 ## Options
 
-| Option            | Effect                                                                   |
-| ----------------- | ------------------------------------------------------------------------ |
-| `--case <name>`   | Pytest case to run, such as `TestCart::test_total`.                      |
-| `--json`          | Print exactly one JSON object on stdout. Progress messages are silenced. |
-| `--log`           | Include the last 4,000 characters of test output.                        |
-| `--fetch`         | Let git fetch a commit that isn't in this clone.                         |
-| `--install`       | `check` only: install missing dependencies in your working tree.         |
-| `--fresh`         | Ignore the cached result for the same commit and test.                   |
-| `--timeout <sec>` | Time limit for one test run. Default 180.                                |
-| `--repo <dir>`    | Repository to use. Default: the current directory.                       |
-| `--failure <n>`   | `explain` only: which failure to explain. Default 1.                     |
-| `--offset <n>`    | `inspect` only: where the log slice starts. Default 0.                   |
-| `--limit <n>`     | `inspect` only: slice length in characters, 200 to 4,000. Default 3,000. |
-| `--base <sha>`    | `plan` only: base commit for changed-path discovery.                         |
-| `--plan <id>`     | `run` or `inspect` only: select a persisted workflow ID.                    |
-| `--surface-offset <n>` | `inspect` only: start at this affected-surface index.                  |
-| `--surface-limit <n>` | `inspect` only: affected surfaces per page, up to 20.                    |
+| Option                 | Effect                                                                   |
+| ---------------------- | ------------------------------------------------------------------------ |
+| `--case <name>`        | Pytest case to run, such as `TestCart::test_total`.                      |
+| `--json`               | Print exactly one JSON object on stdout. Progress messages are silenced. |
+| `--log`                | Include the last 4,000 characters of test output.                        |
+| `--fetch`              | Let git fetch a commit that isn't in this clone.                         |
+| `--install`            | `check` only: install missing dependencies in your working tree.         |
+| `--fresh`              | Ignore the cached result for the same commit and test.                   |
+| `--timeout <sec>`      | Time limit for one test run. Default 180.                                |
+| `--repo <dir>`         | Repository to use. Default: the current directory.                       |
+| `--failure <n>`        | `explain` only: which failure to explain. Default 1.                     |
+| `--offset <n>`         | `inspect` only: where the log slice starts. Default 0.                   |
+| `--limit <n>`          | `inspect` only: slice length in characters, 200 to 4,000. Default 3,000. |
+| `--base <sha>`         | `plan` only: base commit for changed-path discovery.                     |
+| `--plan <id>`          | `run` or `inspect` only: select a persisted workflow ID.                 |
+| `--surface-offset <n>` | `inspect` only: start at this affected-surface index.                    |
+| `--surface-limit <n>`  | `inspect` only: affected surfaces per page, up to 20.                    |
 
 ## Exit codes
 
@@ -228,35 +238,27 @@ Installed dependencies are cached per user, outside the repository: `~/.cache/tr
 
 ## Coding agents (MCP)
 
-`traceyard mcp` serves seven local tools over stdio to any MCP client: `discover`, `reproduce`, `check`, `verify`, `guard`, `explain`, and `inspect`. They run on your machine with no account. Hosted MCP is a different server with three tools (`investigate`, `inspect`, and `verify`) and requires OAuth plus project authorization; see [Connect a coding agent](MCP.md). The local tools return a bounded result envelope; they are not interchangeable with the hosted tool schemas.
+`traceyard mcp` serves a unified local and hosted MCP surface over stdio to any MCP client. `npx -y traceyard setup` automatically configures your detected coding agents (`claude`, `codex`, `antigravity`, `cursor`) to run `npx -y traceyard mcp`.
 
-| Tool        | Same as             | Use                                                                                     |
-| ----------- | ------------------- | --------------------------------------------------------------------------------------- |
-| `discover`  | `traceyard discover`| Inspect repository capabilities without executing code.                                |
-| `plan`      | `traceyard plan`    | Persist a bounded selected/omitted candidate-check plan for changed paths.              |
-| `run`       | `traceyard run`     | Run one supported selected test from a fresh plan; stale plans are rejected.            |
-| `reproduce` | `traceyard repro`   | Rerun the failing test at the exact commit, or at the commit a GitHub Actions job used. |
-| `check`     | `traceyard check`   | Run it against the working tree after each fix attempt.                                 |
-| `verify`    | `traceyard verify`  | Prove the committed fix and write a receipt.                                            |
-| `guard`     | `traceyard guard`   | Before claiming "fixed": reruns the receipt's test; `FIXED` covers that test only.      |
-| `explain`   | `traceyard explain` | The first failure, the line it points to, and the source around it.                     |
-| `inspect`   | `traceyard inspect` | Workflow plans and linked executions, recent runs and receipts, or a full log in slices.|
+- **Local tools** (`discover`, `plan`, `run`, `reproduce`, `check`, `verify`, `guard`, `explain`, `inspect`) run on your machine with no account and produce `LOCAL_PROVISIONAL` evidence.
+- **Hosted tools** (`investigate`, `verify` with `investigationId`, `inspect` with `investigationId`/`section`, `assurance_context`, `query_system_graph`, `get_contracts`, `assess_change`, `get_assessment`, `propose_contract`, `request_validation`) route through the deterministic `route` capability router to `https://traceyard.pilotsaviour229.workers.dev/mcp` using GitHub OAuth credentials, producing `HOSTED_UNATTESTED` evidence. See [Connect a coding agent](MCP.md).
 
-Each tool takes an optional `repo` (absolute path). It defaults to the directory the server started in, or to `--repo`.
+| Tool        | Same as              | Use                                                                                        |
+| ----------- | -------------------- | ------------------------------------------------------------------------------------------ |
+| `discover`  | `traceyard discover` | Inspect local repository capabilities and hosted connection/authorization status.          |
+| `plan`      | `traceyard plan`     | Persist a bounded selected/omitted candidate-check plan for changed paths.                 |
+| `run`       | `traceyard run`      | Run one supported selected test from a fresh plan; stale plans are rejected.               |
+| `reproduce` | `traceyard repro`    | Rerun the failing test at the exact commit, or at the commit a GitHub Actions job used.    |
+| `check`     | `traceyard check`    | Run it against the working tree after each fix attempt.                                    |
+| `verify`    | `traceyard verify`   | Prove the committed fix locally (writes a receipt) or verify a pushed commit in hosted.    |
+| `guard`     | `traceyard guard`    | Before claiming "fixed": reruns the receipt's test; `FIXED` covers that test only.         |
+| `explain`   | `traceyard explain`  | The first failure, the line it points to, and the source around it.                        |
+| `inspect`   | `traceyard inspect`  | Workflow plans, local runs/receipts, or hosted investigations/verifications/capabilities.  |
+| `route`     | —                    | Deterministically check whether an operation runs locally or hosted and its prerequisites. |
 
-**Claude Code**
+Each local tool takes an optional `repo` (absolute path). It defaults to the directory the server started in, or to `--repo`.
 
-```bash
-claude mcp add traceyard -- npx -y traceyard mcp
-```
-
-**Cursor** (`.cursor/mcp.json`) and other clients that use `mcpServers`:
-
-```json
-{ "mcpServers": { "traceyard": { "command": "npx", "args": ["-y", "traceyard", "mcp"] } } }
-```
-
-**VS Code with GitHub Copilot** (`.vscode/mcp.json`):
+For unsupported MCP clients (such as VS Code with GitHub Copilot in `.vscode/mcp.json`) or checkout development, register `npx -y traceyard mcp` (or `node /path/to/traceyard/packages/cli/bin/traceyard.mjs mcp` after `npm ci` with Node.js 22.12.0+):
 
 ```json
 {
@@ -265,16 +267,6 @@ claude mcp add traceyard -- npx -y traceyard mcp
   }
 }
 ```
-
-**Codex** (`~/.codex/config.toml`):
-
-```toml
-[mcp_servers.traceyard]
-command = "npx"
-args = ["-y", "traceyard", "mcp"]
-```
-
-For checkout development, replace `npx -y traceyard` with `node /path/to/traceyard/packages/cli/bin/traceyard.mjs` after running `npm ci` with Node.js 22.12.0 or newer.
 
 ### Token budget
 

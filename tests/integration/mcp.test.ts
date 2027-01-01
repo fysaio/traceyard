@@ -476,4 +476,41 @@ describe("authenticated remote MCP", () => {
       (await env.DB.prepare("SELECT COUNT(*) AS n FROM mcp_grants").first<{ n: number }>())?.n,
     ).toBe(0);
   });
+  it("preserves pending connection and repository context when linking to /repositories", async () => {
+    const { cookie } = await account(951);
+    await env.DB.prepare(
+      "INSERT INTO oauth_clients(id,name,redirects_json,ip_hash,created_at) VALUES (?,?,?,?,?)",
+    )
+      .bind("cli_nav", "Nav Agent", JSON.stringify(["http://127.0.0.1/cb"]), "ip", "2026-01-01T00:00:00Z")
+      .run();
+    const grantId = "grant_" + "a".repeat(32);
+    await env.DB.prepare(
+      "INSERT INTO mcp_grants(id,owner_user_id,project_id,client_id,scopes_json,resource,created_at) SELECT ?,id,NULL,?,?,?,? FROM users WHERE login=?",
+    )
+      .bind(
+        grantId,
+        "cli_nav",
+        JSON.stringify(["investigations:read"]),
+        ORIGIN + "/mcp",
+        "2026-01-01T00:00:00Z",
+        "agent-951",
+      )
+      .run();
+    const res = await SELF.fetch(
+      `${ORIGIN}/oauth/connections?connection=${grantId}&repository=fysaio%2Fnew-repo`,
+      { headers: { Cookie: cookie } },
+    );
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(
+      `/repositories?connection=${grantId}&amp;repository=fysaio%2Fnew-repo&amp;connect=1`,
+    );
+    expect(
+      (
+        await env.DB.prepare("SELECT COUNT(*) AS n FROM mcp_project_permissions").first<{
+          n: number;
+        }>()
+      )?.n,
+    ).toBe(0);
+  });
 });

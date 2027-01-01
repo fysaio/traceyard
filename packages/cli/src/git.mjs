@@ -51,6 +51,12 @@ export async function hasUncommittedChanges(repo) {
   return out.length > 0;
 }
 
+export function parseGitHubRemoteUrl(url) {
+  if (!url || typeof url !== "string") return null;
+  const match = url.trim().match(/github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i);
+  return match?.[1] ?? null;
+}
+
 /** "owner/name" for the origin remote when it points at GitHub, otherwise null. */
 export async function githubRepository(repo) {
   let url;
@@ -59,8 +65,67 @@ export async function githubRepository(repo) {
   } catch {
     return null;
   }
-  const match = url.match(/github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i);
-  return match?.[1] ?? null;
+  return parseGitHubRemoteUrl(url);
+}
+
+/**
+ * Inspect all configured git remotes to detect GitHub repository identity
+ * without guessing when multiple distinct GitHub repositories exist.
+ */
+export async function inspectGitRemotes(repo) {
+  let raw;
+  try {
+    raw = await git(repo, ["remote", "-v"]);
+  } catch {
+    return {
+      remotes: [],
+      githubRepositories: [],
+      selectedRepository: null,
+      ambiguous: false,
+      nonGitHubOnly: false,
+    };
+  }
+  const byName = new Map();
+  for (const line of raw.split(/\r?\n/)) {
+    const match = line.match(/^([^\s]+)\s+([^\s]+)\s+\((fetch|push)\)$/);
+    if (!match) continue;
+    const [, name, url, kind] = match;
+    if (!byName.has(name) || kind === "fetch") {
+      byName.set(name, { name, url, githubRepository: parseGitHubRemoteUrl(url) });
+    }
+  }
+  const remotes = [...byName.values()];
+  const uniqueGitHub = new Map();
+  for (const remote of remotes) {
+    if (remote.githubRepository) {
+      const key = remote.githubRepository.toLowerCase();
+      if (!uniqueGitHub.has(key)) uniqueGitHub.set(key, remote.githubRepository);
+    }
+  }
+  const githubRepositories = [...uniqueGitHub.values()];
+  const ambiguous = githubRepositories.length > 1;
+  return {
+    remotes,
+    githubRepositories,
+    selectedRepository: githubRepositories.length === 1 ? githubRepositories[0] : null,
+    ambiguous,
+    nonGitHubOnly: remotes.length > 0 && githubRepositories.length === 0,
+  };
+}
+
+/** Check whether a commit is reachable from any local remote-tracking branch. */
+export async function isCommitPushed(repo, commit) {
+  if (!commit) return { pushed: false, remoteBranches: [] };
+  try {
+    const out = await git(repo, ["branch", "-r", "--contains", commit]);
+    const remoteBranches = out
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    return { pushed: remoteBranches.length > 0, remoteBranches };
+  } catch {
+    return { pushed: null, remoteBranches: [] };
+  }
 }
 
 /** Full SHA of HEAD, or null in a repository with no commits. */

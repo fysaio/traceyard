@@ -181,14 +181,26 @@ export function oauthRoutes() {
   app.get("/oauth/connections", async (c) => {
     const auth = c.get("auth");
     const requested = c.req.query("connection");
+    const requestedGrant = requested && /^grant_[a-f0-9]{32}$/.test(requested) ? requested : null;
+    const rawRepo = c.req.query("repository") ?? "";
+    const requestedRepo = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(rawRepo) ? rawRepo : null;
+    const returnParams = new URLSearchParams();
+    if (requestedGrant) returnParams.set("connection", requestedGrant);
+    if (requestedRepo) returnParams.set("repository", requestedRepo);
+    const selfPath =
+      returnParams.size > 0 ? `/oauth/connections?${returnParams.toString()}` : "/oauth/connections";
+    const connectParams = new URLSearchParams();
+    if (requestedGrant) connectParams.set("connection", requestedGrant);
+    if (requestedRepo) connectParams.set("repository", requestedRepo);
+    if (requestedGrant || requestedRepo) connectParams.set("connect", "1");
+    const connectRepoHref =
+      connectParams.size > 0 ? `/repositories?${connectParams.toString()}` : "/repositories";
     if (!auth)
       return c.html(
         page(
           "Manage coding agents",
           `<p>Sign in to manage your coding agents.</p><a class="button" href="/api/auth/github/start?returnTo=${encodeURIComponent(
-            requested && /^grant_[a-f0-9]{32}$/.test(requested)
-              ? "/oauth/connections?connection=" + requested
-              : "/oauth/connections",
+            selfPath,
           )}">Continue with GitHub</a>`,
         ),
         401,
@@ -204,7 +216,21 @@ export function oauthRoutes() {
     )
       .bind(auth.user.id)
       .all<{ grant_id: string; project_id: string }>();
-    const repositoryProjects = projects.filter((project) => project.repository);
+    const repositoryProjects = projects
+      .filter((project) => project.repository)
+      .sort((a, b) => {
+        if (!requestedRepo) return 0;
+        const aMatch = a.repository?.toLowerCase() === requestedRepo.toLowerCase() ? 0 : 1;
+        const bMatch = b.repository?.toLowerCase() === requestedRepo.toLowerCase() ? 0 : 1;
+        return aMatch - bMatch;
+      });
+    const repoConnected =
+      !requestedRepo ||
+      repositoryProjects.some((p) => p.repository?.toLowerCase() === requestedRepo.toLowerCase());
+    const missingRepoBanner =
+      requestedRepo && !repoConnected
+        ? `<p>Repository <strong>${escape(requestedRepo)}</strong> is not connected to Traceyard yet. <a href="${escape(connectRepoHref)}">Connect ${escape(requestedRepo)}</a> first, then return here to allow access.</p>`
+        : "";
     const body = connections.results
       .filter((connection) => !requested || requested === connection.id)
       .map((connection) => {
@@ -223,12 +249,17 @@ export function oauthRoutes() {
             (project) => `<form class="project-access" method="post" action="/oauth/connections">
         <input type="hidden" name="connection" value="${escape(connection.id)}">
         <input type="hidden" name="project" value="${escape(project.id)}">
-        <p><strong>${escape(project.repository ?? "Project: " + project.name)}</strong><br><span class="muted">This agent can use only the capabilities listed above.</span></p>
+        <p><strong>${escape(project.repository ?? "Project: " + project.name)}</strong>${
+          requestedRepo && project.repository?.toLowerCase() === requestedRepo.toLowerCase()
+            ? " (Requested)"
+            : ""
+        }<br><span class="muted">This agent can use only the capabilities listed above.</span></p>
         <button name="decision" value="${allowed.has(project.id) ? "remove" : "allow"}">${allowed.has(project.id) ? "Remove access" : "Allow access"}</button>
       </form>`,
           )
           .join("");
         return `<section class="connection"><h2>${escape(connection.name)}</h2><p>For each repository you allow, this agent can ${escape(actions)}. Access stays limited to the repositories you choose.</p>
+        ${missingRepoBanner}
         ${rows || "<p>No projects yet.</p>"}
         <form method="post" action="/oauth/connections"><input type="hidden" name="connection" value="${escape(connection.id)}"><button class="secondary" name="decision" value="disconnect">Disconnect agent</button></form></section>`;
       })
@@ -236,7 +267,7 @@ export function oauthRoutes() {
     return c.html(
       page(
         "Manage coding agents",
-        `${body || "<p>No matching connection.</p>"}<p><a href="/repositories">Connect a repository</a> · <a href="/oauth/connections">All agents</a></p>`,
+        `${body || "<p>No matching connection.</p>"}<p><a href="${escape(connectRepoHref)}">Connect a repository</a> · <a href="/oauth/connections">All agents</a></p>`,
       ),
     );
   });

@@ -80,16 +80,25 @@ describe("traceyard mcp", () => {
     await rm(repo, { recursive: true, force: true });
   });
 
-  it("offers the local tools with agent instructions", async () => {
+  it("offers the unified local and hosted tools with agent instructions", async () => {
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([
+      "assess_change",
+      "assurance_context",
       "check",
       "discover",
       "explain",
+      "get_assessment",
+      "get_contracts",
       "guard",
       "inspect",
+      "investigate",
       "plan",
+      "propose_contract",
+      "query_system_graph",
       "reproduce",
+      "request_validation",
+      "route",
       "run",
       "verify",
     ]);
@@ -337,7 +346,7 @@ describe("traceyard mcp over stdio", () => {
     const client = new Client({ name: "stdio-test", version: "1.0.0" });
     try {
       await client.connect(transport);
-      expect((await client.listTools()).tools).toHaveLength(9);
+      expect((await client.listTools()).tools).toHaveLength(18);
       const result = (await client.callTool({
         name: "reproduce",
         arguments: { testPath: "sum.test.js", commit: broken },

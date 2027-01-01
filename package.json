@@ -81,6 +81,6 @@
     "test-exclude": "8.0.0"
   },
   "bin": {
-    "traceyard": "agent/cli.mjs"
+    "traceyard": "packages/cli/bin/traceyard.mjs"
   }
 }
