@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { lstat, mkdtemp, readdir, rm, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -54,6 +54,21 @@ export async function ensureCommit(repo, commit, { fetch = false, token } = {}) 
   }
 }
 
+async function unlinkSymlinks(dir) {
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (entry.name === ".git") continue;
+    const full = join(dir, entry.name);
+    const info = await lstat(full).catch(() => null);
+    if (!info) continue;
+    if (info.isSymbolicLink()) {
+      await unlink(full).catch(() => {});
+    } else if (info.isDirectory()) {
+      await unlinkSymlinks(full);
+    }
+  }
+}
+
 /**
  * Check out `commit` into a detached, throwaway worktree. The developer's own
  * working tree and index are never touched. Always call `remove()`.
@@ -77,6 +92,7 @@ export async function checkoutCommit(repo, commit, options = {}) {
     async remove() {
       if (removed) return;
       removed = true;
+      await unlinkSymlinks(path).catch(() => {});
       await git(repo, ["worktree", "remove", "--force", path]).catch(() => {});
       await rm(parent, { recursive: true, force: true });
       await git(repo, ["worktree", "prune"]).catch(() => {});

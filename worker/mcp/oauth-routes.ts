@@ -181,16 +181,26 @@ export function oauthRoutes() {
   app.get("/oauth/connections", async (c) => {
     const auth = c.get("auth");
     const requested = c.req.query("connection");
+    const requestedGrant = requested && /^grant_[a-f0-9]{32}$/.test(requested) ? requested : null;
     const rawRepo = c.req.query("repository") ?? "";
     const requestedRepo = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(rawRepo) ? rawRepo : null;
+    const returnParams = new URLSearchParams();
+    if (requestedGrant) returnParams.set("connection", requestedGrant);
+    if (requestedRepo) returnParams.set("repository", requestedRepo);
+    const selfPath =
+      returnParams.size > 0 ? `/oauth/connections?${returnParams.toString()}` : "/oauth/connections";
+    const connectParams = new URLSearchParams();
+    if (requestedGrant) connectParams.set("connection", requestedGrant);
+    if (requestedRepo) connectParams.set("repository", requestedRepo);
+    if (requestedGrant || requestedRepo) connectParams.set("connect", "1");
+    const connectRepoHref =
+      connectParams.size > 0 ? `/repositories?${connectParams.toString()}` : "/repositories";
     if (!auth)
       return c.html(
         page(
           "Manage coding agents",
           `<p>Sign in to manage your coding agents.</p><a class="button" href="/api/auth/github/start?returnTo=${encodeURIComponent(
-            requested && /^grant_[a-f0-9]{32}$/.test(requested)
-              ? "/oauth/connections?connection=" + requested
-              : "/oauth/connections",
+            selfPath,
           )}">Continue with GitHub</a>`,
         ),
         401,
@@ -219,7 +229,7 @@ export function oauthRoutes() {
       repositoryProjects.some((p) => p.repository?.toLowerCase() === requestedRepo.toLowerCase());
     const missingRepoBanner =
       requestedRepo && !repoConnected
-        ? `<p>Repository <strong>${escape(requestedRepo)}</strong> is not connected to Traceyard yet. <a href="/repositories">Connect ${escape(requestedRepo)}</a> first, then return here to allow access.</p>`
+        ? `<p>Repository <strong>${escape(requestedRepo)}</strong> is not connected to Traceyard yet. <a href="${escape(connectRepoHref)}">Connect ${escape(requestedRepo)}</a> first, then return here to allow access.</p>`
         : "";
     const body = connections.results
       .filter((connection) => !requested || requested === connection.id)
@@ -257,7 +267,7 @@ export function oauthRoutes() {
     return c.html(
       page(
         "Manage coding agents",
-        `${body || "<p>No matching connection.</p>"}<p><a href="/repositories">Connect a repository</a> · <a href="/oauth/connections">All agents</a></p>`,
+        `${body || "<p>No matching connection.</p>"}<p><a href="${escape(connectRepoHref)}">Connect a repository</a> · <a href="/oauth/connections">All agents</a></p>`,
       ),
     );
   });

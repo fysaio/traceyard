@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ProjectLink as Link } from "../components/project-link";
 import {
@@ -82,8 +82,43 @@ function useCatalog(projectId: string) {
   });
 }
 
+export function parsePendingAgentAuthorization(search: string): {
+  connection: string | null;
+  repository: string | null;
+  connect: boolean;
+} {
+  const params = new URLSearchParams(search);
+  const rawConnection = params.get("connection") ?? "";
+  const rawRepository = params.get("repository") ?? "";
+  return {
+    connection: /^grant_[a-f0-9]{32}$/.test(rawConnection) ? rawConnection : null,
+    repository: /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(rawRepository) ? rawRepository : null,
+    connect: params.get("connect") === "1",
+  };
+}
+
+export function buildAgentAuthorizationReturnUrl(
+  connection: string,
+  repository?: string | null,
+): string {
+  const params = new URLSearchParams({ connection });
+  if (repository && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) {
+    params.set("repository", repository);
+  }
+  return `/oauth/connections?${params.toString()}`;
+}
+
 export function RepositoriesPage() {
   const { openConnect } = useWorkspace();
+  const location = useLocation();
+  const pending = parsePendingAgentAuthorization(location.search);
+  const autoOpenedConnect = useRef(false);
+  useEffect(() => {
+    if (pending.connect && !autoOpenedConnect.current) {
+      autoOpenedConnect.current = true;
+      openConnect();
+    }
+  }, [pending.connect, openConnect]);
   const q = useQuery({
     queryKey: ["workspace-projects"],
     queryFn: () => request<{ items: RepositoryCard[] }>("/api/workspace/projects"),
@@ -94,6 +129,9 @@ export function RepositoriesPage() {
   const items = all.filter((p) =>
     p.repository!.toLowerCase().includes(search.trim().toLowerCase()),
   );
+  const returnUrl = pending.connection
+    ? buildAgentAuthorizationReturnUrl(pending.connection, pending.repository)
+    : null;
   return (
     <div className="page">
       <PageHeader
@@ -108,6 +146,20 @@ export function RepositoriesPage() {
           )
         }
       />
+      {returnUrl && (
+        <div className="card stack">
+          <p>
+            <strong>Agent authorization pending</strong>
+            {pending.repository ? ` for ${pending.repository}` : ""}. Connect the repository, then
+            approve access for your coding agent on the next screen.
+          </p>
+          <div>
+            <a className="btn" href={returnUrl}>
+              Return to agent authorization
+            </a>
+          </div>
+        </div>
+      )}
       {q.isPending ? (
         <Spinner label="Loading repositories…" />
       ) : q.error ? (
@@ -771,7 +823,9 @@ export function ConnectRepository({
 }) {
   const { session } = useWorkspace(),
     cache = useQueryClient(),
-    navigate = useNavigate();
+    navigate = useNavigate(),
+    location = useLocation(),
+    pending = parsePendingAgentAuthorization(location.search);
   const q = useQuery({
     queryKey: ["github-repositories", session.user!.id],
     queryFn: () => request<RepositoryChoices>("/api/repositories"),
@@ -814,6 +868,16 @@ export function ConnectRepository({
         project,
       ]);
       savePreference("project:" + session.user!.id, project.id);
+      if (pending.connection) {
+        connected();
+        window.location.assign(
+          buildAgentAuthorizationReturnUrl(
+            pending.connection,
+            project.repository ?? pending.repository,
+          ),
+        );
+        return;
+      }
       navigate("/investigations?project=" + encodeURIComponent(project.id));
       connected();
     },

@@ -2,7 +2,7 @@
   "name": "@traceyard/cli",
   "version": "0.1.1",
   "private": true,
-  "description": "Reproduce a failing test at the exact commit, check a fix, and record a receipt that it passed. No account, no server.",
+  "description": "Unified local and hosted verification for coding agents.",
   "license": "MIT",
   "type": "module",
   "engines": {
