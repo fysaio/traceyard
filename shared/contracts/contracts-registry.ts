@@ -1,22 +1,13 @@
 import { z } from "zod";
+import { contractTypeSchema } from "../../packages/core/src/mcp-contracts.mjs";
 import { repositoryPathSchema } from "./repository-index";
+
+export { contractTypeSchema };
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 export const contractIdSchema = z.string().regex(/^ctr_[a-f0-9]{24}$/);
 export const contractVersionIdSchema = z.string().regex(/^ctrv_[a-f0-9]{24}$/);
 
-export const contractTypeSchema = z.enum([
-  "openapi",
-  "json_schema",
-  "asyncapi",
-  "protobuf",
-  "graphql",
-  "db_schema",
-  "db_migration",
-  "package_interface",
-  "architecture_rule",
-  "system_invariant",
-]);
 export type ContractType = z.infer<typeof contractTypeSchema>;
 
 export const contractApprovalStatusSchema = z.enum([

@@ -781,7 +781,11 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
         contractType: contractTypeSchema,
         repositoryId: z.string().min(1).max(128).optional(),
         sourcePath: repositoryPathSchema.optional(),
-        spec: z.unknown(),
+        spec: z
+          .unknown()
+          .describe(
+            "Contract specification payload (e.g., an OpenAPI 3.x or JSON Schema object).",
+          ),
         outputChars: budget,
       },
       annotations: {
@@ -835,7 +839,12 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
         projectId: projectSelection,
         assessmentId: z.string().regex(/^asmt_[a-f0-9]{24}$/),
         obligationId: z.string().regex(/^obl_[a-f0-9]{24}$/),
-        candidateSpec: z.unknown().optional(),
+        candidateSpec: z
+          .unknown()
+          .optional()
+          .describe(
+            "Candidate contract specification (e.g., OpenAPI 3.x JSON object) to validate against the registered base contract. Defaults to the base contract when omitted.",
+          ),
         outputChars: budget,
       },
       annotations: {

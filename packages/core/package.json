@@ -22,6 +22,7 @@
     "src"
   ],
   "dependencies": {
-    "@babel/parser": "^7.29.14"
+    "@babel/parser": "^7.29.14",
+    "zod": "^4.6.7"
   }
 }

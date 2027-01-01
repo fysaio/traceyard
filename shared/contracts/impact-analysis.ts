@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { repositoryPathSchema } from "./repository-index";
+import { changeSetSchema } from "../../packages/core/src/mcp-contracts.mjs";
 import {
   relationshipProvenanceCategorySchema,
   relationshipStateSchema,
@@ -9,29 +9,8 @@ import {
 import { contractIdSchema } from "./contracts-registry";
 import { changeAwarePlanSchema } from "./change-aware-plan";
 
-const digest = z.string().regex(/^[a-f0-9]{64}$/);
-const commitSha = z.string().regex(/^[a-f0-9]{40}$/);
+export { changeSetSchema };
 
-export const changeSetSchema = z
-  .object({
-    changeId: z.string().min(1).max(128),
-    repositoryId: z.string().min(1).max(128),
-    githubRepoId: z.number().int().positive().nullable().optional(),
-    baseCommit: commitSha.nullable().optional(),
-    headCommit: commitSha.nullable().optional(),
-    baseTreeSha: commitSha.nullable().optional(),
-    headTreeSha: commitSha.nullable().optional(),
-    mergeBaseCommit: commitSha.nullable().optional(),
-    mergeGroupCommit: commitSha.nullable().optional(),
-    aggregateDiffFingerprint: digest.nullable().optional(),
-    worktreeFingerprint: digest.nullable().optional(),
-    isProvisionalLocal: z.boolean().default(false),
-    changedPaths: z.array(repositoryPathSchema).min(1).max(25000),
-    source: z
-      .enum(["git_diff", "github_pr", "merge_group", "local_worktree", "manual"])
-      .default("git_diff"),
-  })
-  .strict();
 export type ChangeSet = z.infer<typeof changeSetSchema>;
 
 export const impactRelationshipStepSchema = z

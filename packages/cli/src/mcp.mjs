@@ -11,6 +11,12 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { agentResult } from "../../core/src/agent-result.mjs";
 import { evidenceClaimSummary } from "../../core/src/evidence.mjs";
+import {
+  changeSetSchema,
+  contractTypeSchema,
+  graphQuerySchema,
+  repositoryPathSchema,
+} from "../../core/src/mcp-contracts.mjs";
 import { validPytestCase } from "../../core/src/pytest.mjs";
 import { createCredentialStore, normalizeOrigin } from "./credentials.mjs";
 import { isStandardLimitation } from "./evidence.mjs";
@@ -582,7 +588,13 @@ export function createLocalServer({
         description:
           "Deterministically evaluate whether an operation should run locally or hosted, and verify prerequisites (auth, project authorization, pushed commits) without executing anything.",
         inputSchema: {
-          operation: z.string().min(1).max(60),
+          operation: z
+            .string()
+            .min(1)
+            .max(60)
+            .describe(
+              "Target operation to evaluate: local (discover, plan, run, reproduce, check, verify, local_verify, guard, explain, inspect, local_inspect) or hosted (investigate, hosted_verify, hosted_inspect, assurance_context, query_system_graph, get_contracts, assess_change, get_assessment, propose_contract, request_validation, merge_group_assurance).",
+            ),
           mode: z.enum(["analyze", "execute", "replay"]).optional(),
           commit: sha40.optional(),
           workingTree: z.boolean().default(false),
@@ -628,7 +640,7 @@ export function createLocalServer({
           mode: z.enum(["analyze", "execute", "replay"]).default("analyze"),
           captureInteractions: z.boolean().default(false),
           recordingId: z.string().max(100).optional(),
-          testPath: z.string().max(240).optional(),
+          testPath: repositoryPathSchema.optional(),
           testCase: testCase.optional(),
           commit: sha40.optional(),
           expectedRepository: z.string().max(200).optional(),
@@ -694,7 +706,7 @@ export function createLocalServer({
         description:
           "Run a bounded, paginated query over the hosted workspace system graph snapshot.",
         inputSchema: {
-          query: z.record(z.string(), z.unknown()),
+          query: graphQuerySchema,
           projectId: z.string().min(1).max(100).optional(),
           expectedRepository: z.string().max(200).optional(),
           repo: repo.optional(),
@@ -752,7 +764,7 @@ export function createLocalServer({
           "Create a durable, revision-bound hosted Change Record assessment for a change set and derive its deterministic proof obligations.",
         inputSchema: {
           snapshotId: z.string().regex(/^snap_[a-f0-9]{24}$/).optional(),
-          changeSet: z.record(z.string(), z.unknown()),
+          changeSet: changeSetSchema,
           previousAssessmentId: z.string().regex(/^asmt_[a-f0-9]{24}$/).optional(),
           projectId: z.string().min(1).max(100).optional(),
           expectedRepository: z.string().max(200).optional(),
@@ -813,10 +825,14 @@ export function createLocalServer({
           "Propose a missing engineering contract for maintainer review in hosted Traceyard. Always recorded as agent_proposed.",
         inputSchema: {
           name: z.string().min(1).max(200),
-          contractType: z.string().min(1).max(64),
+          contractType: contractTypeSchema,
           repositoryId: z.string().min(1).max(128).optional(),
-          sourcePath: z.string().max(240).optional(),
-          spec: z.unknown(),
+          sourcePath: repositoryPathSchema.optional(),
+          spec: z
+            .unknown()
+            .describe(
+              "Contract specification payload (e.g., an OpenAPI 3.x or JSON Schema object).",
+            ),
           projectId: z.string().min(1).max(100).optional(),
           expectedRepository: z.string().max(200).optional(),
           repo: repo.optional(),
@@ -851,7 +867,12 @@ export function createLocalServer({
         inputSchema: {
           assessmentId: z.string().regex(/^asmt_[a-f0-9]{24}$/),
           obligationId: z.string().regex(/^obl_[a-f0-9]{24}$/),
-          candidateSpec: z.unknown().optional(),
+          candidateSpec: z
+            .unknown()
+            .optional()
+            .describe(
+              "Candidate contract specification (e.g., OpenAPI 3.x JSON object) to validate against the registered base contract. Defaults to the base contract when omitted.",
+            ),
           projectId: z.string().min(1).max(100).optional(),
           expectedRepository: z.string().max(200).optional(),
           repo: repo.optional(),
