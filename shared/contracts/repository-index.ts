@@ -1,12 +1,6 @@
 import { z } from "zod";
-export const repositoryPathSchema = z
-  .string()
-  .min(1)
-  .max(240)
-  .refine(
-    (p) =>
-      !p.startsWith("/") && !p.includes("\\") && !p.split("/").includes("..") && !p.startsWith("-"),
-  );
+import { repositoryPathSchema } from "../../packages/core/src/mcp-contracts.mjs";
+export { repositoryPathSchema };
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 export const indexedFileSchema = z
   .object({

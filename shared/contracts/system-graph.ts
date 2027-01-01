@@ -1,56 +1,25 @@
 import { z } from "zod";
+import {
+  graphQuerySchema,
+  relationshipStateSchema,
+  systemEntityTypeSchema,
+  systemRelationshipTypeSchema,
+} from "../../packages/core/src/mcp-contracts.mjs";
 import { repositoryPathSchema } from "./repository-index";
+
+export {
+  graphQuerySchema,
+  relationshipStateSchema,
+  systemEntityTypeSchema,
+  systemRelationshipTypeSchema,
+};
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const entityIdSchema = z.string().regex(/^ent_[a-f0-9]{24}$/);
 const relationshipIdSchema = z.string().regex(/^rel_[a-f0-9]{24}$/);
 const snapshotIdSchema = z.string().regex(/^snap_[a-f0-9]{24}$/);
 
-export const systemEntityTypeSchema = z.enum([
-  "workspace",
-  "repository",
-  "package",
-  "service",
-  "application",
-  "api",
-  "endpoint",
-  "schema",
-  "shared_type",
-  "database",
-  "table",
-  "migration",
-  "event",
-  "event_producer",
-  "event_consumer",
-  "generated_artifact",
-  "source_definition",
-  "test",
-  "build_target",
-  "ci_workflow",
-  "deployment_unit",
-  "owner",
-  "engineering_contract",
-]);
 export type SystemEntityType = z.infer<typeof systemEntityTypeSchema>;
-
-export const systemRelationshipTypeSchema = z.enum([
-  "CONTAINS",
-  "DEPENDS_ON",
-  "IMPORTS",
-  "IMPLEMENTS",
-  "EXPOSES",
-  "CONSUMES",
-  "PRODUCES",
-  "READS",
-  "WRITES",
-  "GENERATES",
-  "GENERATED_FROM",
-  "TESTS",
-  "DEPLOYS_WITH",
-  "OWNED_BY",
-  "CONTRACT_GOVERNS",
-  "VALIDATED_BY",
-]);
 export type SystemRelationshipType = z.infer<typeof systemRelationshipTypeSchema>;
 
 export const relationshipProvenanceCategorySchema = z.enum([
@@ -69,13 +38,6 @@ export const relationshipProvenanceCategorySchema = z.enum([
 ]);
 export type RelationshipProvenanceCategory = z.infer<typeof relationshipProvenanceCategorySchema>;
 
-export const relationshipStateSchema = z.enum([
-  "Confirmed",
-  "Candidate",
-  "Unknown",
-  "Unsupported",
-  "Stale",
-]);
 export type RelationshipState = z.infer<typeof relationshipStateSchema>;
 
 export const relationshipProvenanceSchema = z
@@ -196,17 +158,4 @@ export const snapshotDiffSchema = z
   .strict();
 export type SnapshotDiff = z.infer<typeof snapshotDiffSchema>;
 
-export const graphQuerySchema = z
-  .object({
-    snapshotId: snapshotIdSchema.optional(),
-    entityId: entityIdSchema.optional(),
-    entityType: systemEntityTypeSchema.optional(),
-    relationshipType: systemRelationshipTypeSchema.optional(),
-    state: relationshipStateSchema.optional(),
-    direction: z.enum(["outbound", "inbound", "both"]).default("both"),
-    maxDepth: z.number().int().min(1).max(5).default(2),
-    limit: z.number().int().min(1).max(200).default(50),
-    cursor: z.string().max(200).optional(),
-  })
-  .strict();
 export type GraphQuery = z.infer<typeof graphQuerySchema>;
