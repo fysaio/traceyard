@@ -45,15 +45,36 @@ export async function requireInvestigationProject(
 ) {
   if (!(await getOwnedProject(db, userId, projectId))) throw notFound("Project not found.");
 }
+function redactionTruncated(value: unknown, depth = 0): boolean {
+  if (depth > 8) return true;
+  if (typeof value === "string") return value.length > 8000;
+  if (Array.isArray(value))
+    return value.length > 100 || value.some((item) => redactionTruncated(item, depth + 1));
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value);
+    return (
+      entries.length > 100 ||
+      entries.some(([key, item]) =>
+        /password|secret|token|authorization|cookie|api.?key/iu.test(key)
+          ? false
+          : redactionTruncated(item, depth + 1),
+      )
+    );
+  }
+  return false;
+}
 function bounded(value: unknown, max = 16000): { content: unknown; truncated: boolean } {
   const content = redact(value),
-    text = JSON.stringify(content);
-  return text.length <= max
+    text = JSON.stringify(content),
+    truncated = redactionTruncated(value) || text.length > max;
+  return !truncated
     ? { content, truncated: false }
-    : {
-        content: { preview: text.slice(0, max - 100), omitted: true },
-        truncated: true,
-      };
+    : text.length <= max
+      ? { content, truncated: true }
+      : {
+          content: { preview: text.slice(0, max - 100), omitted: true },
+          truncated: true,
+        };
 }
 function view(row: Row, evidence: Omit<EvidenceRow, "content_json">[]): Investigation {
   const finding = JSON.parse(row.finding_json) as Investigation["finding"];
@@ -194,10 +215,18 @@ export async function getInvestigationStatus(
     .first<Pick<Row, "id" | "status" | "finding_json">>();
   if (!row) throw notFound("Investigation not found.");
   const finding = JSON.parse(row.finding_json) as Investigation["finding"];
+  const assurance = finding.limitations.find((item) => item.startsWith("EVIDENCE_READY means"));
+  const orderedLimitations = assurance
+    ? [assurance, ...finding.limitations.filter((item) => item !== assurance)]
+    : finding.limitations;
+  const limitations = orderedLimitations.slice(0, 5);
   return {
     investigationId: row.id,
     status: row.status,
+    basis: finding.basis,
     summary: finding.summary.slice(0, 250),
+    limitations,
+    limitationsTruncated: orderedLimitations.length > limitations.length,
     nextPollAfterMs: row.status === "EXECUTING" ? 5000 : null,
   };
 }
@@ -257,6 +286,8 @@ async function collect(
     filesScanned?: number;
     warnings?: string[];
     operations?: { file: string; name: string; line: number; calls: string[] }[];
+    operationsTruncated?: boolean;
+    operationsDiscovered?: number;
   };
   const snapshot: SourceSnapshot = {
     repository: repo?.full_name ?? null,
@@ -269,7 +300,8 @@ async function collect(
     "Source relationships describe possible behavior, not an observed execution.",
   ];
   if (target.kind === "source") {
-    let operations = scan.operations ?? [];
+    const discoveredOperations = scan.operations ?? [];
+    let operations = discoveredOperations;
     if (target.operationKey) {
       const keys = await Promise.all(
         operations.map(async (o) => ({ o, key: await operationKey(o.file, o.name) })),
@@ -277,19 +309,6 @@ async function collect(
       operations = keys.filter((x) => x.key === target.operationKey).map((x) => x.o);
       if (!operations.length) throw notFound("Source operation not found.");
     }
-    evidence.push({
-      kind: "source",
-      basis: "source",
-      title: "Indexed source operations",
-      ...bounded({ operations: operations.slice(0, 30), snapshot }),
-    });
-    summary = operations.length
-      ? `Traceyard read ${plural(snapshot.filesScanned, "file")} and mapped ${plural(operations.length, "function")}. Nothing was run.`
-      : "Traceyard hasn’t finished reading this repository yet. Nothing was run.";
-    nextAction = operations.length
-      ? "Pick a test to run, or open a failed check."
-      : "Connect a repository, or wait for Traceyard to finish reading it.";
-    if (operations.length > 30) limitations.push("The evidence contains the first 30 operations.");
     const index = await getRepositoryIndex(
       db,
       userId,
@@ -297,24 +316,105 @@ async function collect(
       target.operationKey ? operations[0]?.file : undefined,
       snapshot.commit ?? undefined,
     );
+    let indexCoverageMismatch = false;
     if (index) {
       snapshot.commit = index.commit;
-      snapshot.filesScanned = index.coverage.scanned;
-      snapshot.warnings = index.coverage.warnings;
+      snapshot.filesScanned = index.counts.indexedFiles;
+      snapshot.warnings = [...new Set([...snapshot.warnings, ...index.coverage.warnings])].slice(
+        0,
+        40,
+      );
+      indexCoverageMismatch = index.coverage.scanned !== index.counts.indexedFiles;
+    }
+    const operationEvidence = bounded({ operations: operations.slice(0, 30), snapshot });
+    evidence.push({
+      kind: "source",
+      basis: "source",
+      title: "Indexed source operations",
+      ...operationEvidence,
+    });
+    if (operations.length > 30)
+      limitations.push("The evidence contains the first 30 operations.");
+    if (operationEvidence.truncated)
+      limitations.push(
+        "The source operation evidence payload was truncated; inspect the retained evidence for the bounded preview.",
+      );
+    nextAction = operations.length
+      ? "Pick a test to run, or open a failed check."
+      : "Connect a repository, or wait for Traceyard to finish reading it.";
+    if (index) {
+      const indexEvidence = bounded(index);
       evidence.push({
         kind: "source",
         basis: "source",
         title: "Repository packages and related tests",
-        ...bounded(index),
+        ...indexEvidence,
       });
-      const tests = target.operationKey ? index.relatedTests : index.files.filter((f) => f.isTest);
-      summary += ` It found ${plural(tests.length, "test file")} across ${plural(index.packages.length, "package")}.`;
-      if (tests.length) nextAction = "Pick one of these tests and run it.";
-      if (index.truncated)
+      if (indexEvidence.truncated)
         limitations.push(
-          "The index view is paginated; not all file records are included in this evidence.",
+          "The repository index evidence payload was truncated; inspect the retained API record for the full bounded page.",
         );
     }
+    const filesRead = index ? index.counts.indexedFiles : snapshot.filesScanned;
+    const operationDiscoveryTruncated =
+      scan.operationsTruncated === true ||
+      (typeof scan.operationsDiscovered === "number" &&
+        scan.operationsDiscovered > discoveredOperations.length);
+    if (operationDiscoveryTruncated)
+      limitations.push(
+        "Repository operation discovery is partial; only the first 100 discovered operations were retained.",
+      );
+    const summaryParts = [
+      "Source inventory only; no code was executed and the question was not answered semantically.",
+    ];
+    if (operations.length) {
+      const readClause = index
+        ? `Traceyard read ${plural(filesRead, "indexed file")}`
+        : `Traceyard scanned ${plural(filesRead, "source file")}`;
+      summaryParts.push(
+        `${readClause} and mapped ${plural(operations.length, "discovered function")}${operationDiscoveryTruncated ? " (operation discovery is partial; only the first 100 are retained)" : ""}.`,
+      );
+    } else if (index) {
+      summaryParts.push(
+        `Traceyard has recorded no source operations; the repository index contains ${plural(filesRead, "indexed file")}.`,
+      );
+    } else if (filesRead) {
+      summaryParts.push(
+        `Traceyard has recorded no source operations; it scanned ${plural(filesRead, "source file")}.`,
+      );
+    } else {
+      summaryParts.push("Traceyard hasn’t finished reading this repository yet.");
+    }
+    if (index) {
+      const coveragePartial =
+        index.coverage.truncated || index.coverage.skipped > 0 || indexCoverageMismatch;
+      const testCount = target.operationKey ? index.counts.relatedTests : index.counts.indexedTests;
+      const testLabel = target.operationKey ? "related indexed test file" : "indexed test file";
+      summaryParts.push(
+        `It found ${plural(testCount, testLabel)} across ${plural(index.packages.length, "indexed package")}${coveragePartial ? " (index coverage is partial)" : ""}.`,
+      );
+      if (testCount) nextAction = "Pick one of these tests and run it.";
+      if (indexCoverageMismatch)
+        limitations.push(
+          `Index coverage metadata reported ${plural(index.coverage.scanned, "scanned file")}, but the complete index contains ${plural(index.counts.indexedFiles, "indexed file")}; repository-wide counts use the complete index.`,
+        );
+      if (index.page.filesTruncated)
+        limitations.push(
+          `The evidence lists only the first ${index.page.returnedFiles} of ${index.counts.matchingFiles} matching indexed files; counts use the complete index.`,
+        );
+      if (index.page.relatedTestsTruncated)
+        limitations.push(
+          `The evidence lists only the first ${index.page.returnedRelatedTests} of ${index.counts.relatedTests} related indexed tests; counts use the complete index.`,
+        );
+      if (coveragePartial)
+        limitations.push(
+          `The hosted repository index is partial${index.coverage.skipped ? ` (${plural(index.coverage.skipped, "file")} skipped)` : ""}; repository-wide counts cover indexed files only.`,
+        );
+    }
+    limitations.push(
+      "EVIDENCE_READY means evidence was recorded; it does not mean the question was answered, code was executed, or a change was verified.",
+    );
+    summary = summaryParts.join(" ");
   } else if (target.kind === "check") {
     const check = await db
       .prepare(
@@ -336,14 +436,19 @@ async function collect(
       snapshot.filesScanned = 0;
       snapshot.warnings = ["The source index does not match this check's revision."];
     }
+    const checkEvidence = bounded(check);
     evidence.push({
       kind: "check",
       basis: "observed",
       title: "Reported repository check",
-      ...bounded(check),
+      ...checkEvidence,
     });
+    if (checkEvidence.truncated)
+      limitations.push(
+        "The repository check evidence payload was truncated; inspect the retained evidence for the bounded preview.",
+      );
     const events = JSON.parse(check.events_json) as { message?: string }[];
-    summary = `${check.phase}: ${check.status}. ${events.at(-1)?.message ?? "Inspect retained check events."}`;
+    summary = `Observed repository check record (no code was executed by this investigation): ${check.phase}: ${check.status}. ${events.at(-1)?.message ?? "Inspect retained check events."}`;
     limitations.push("A command result does not prove that an application operation was traced.");
     nextAction =
       check.status === "FAILED"
@@ -357,20 +462,33 @@ async function collect(
       .bind(projectId, target.ref)
       .all<{ name: string; status: string; attributes_json: string; error_json: string | null }>();
     if (!spans.results.length) throw notFound("Trace not found.");
-    const failed = spans.results.filter((s) => s.status === "FAILED");
+    const selectedSpans = spans.results.slice(0, 100);
+    const spansTruncated = spans.results.length > 100;
+    const failed = selectedSpans.filter((s) => s.status === "FAILED");
+    const traceEvidence = bounded(selectedSpans);
     evidence.push({
       kind: "trace",
       basis: "observed",
       title: "Recorded trace spans",
-      ...bounded(spans.results.slice(0, 100)),
-      truncated: spans.results.length > 100 || bounded(spans.results.slice(0, 100)).truncated,
+      ...traceEvidence,
+      truncated: spansTruncated || traceEvidence.truncated,
     });
-    summary = failed.length
-      ? `${failed.length} recorded span(s) failed. ${failed
-          .slice(0, 3)
-          .map((s) => `${s.name}: ${s.error_json ?? "No error detail retained"}`)
-          .join("; ")}`
-      : "The retained spans report no failure. This does not establish complete application coverage.";
+    if (spansTruncated)
+      limitations.push(
+        "Only the first 100 recorded spans were inspected; failed-span counts are partial.",
+      );
+    if (traceEvidence.truncated)
+      limitations.push(
+        "The trace evidence payload was truncated; inspect the retained evidence for the bounded preview.",
+      );
+    summary = `Observed trace record (no code was executed by this investigation): ${
+      failed.length
+        ? `${failed.length} failed span(s) recorded${spansTruncated ? " in the first 100 spans" : ""}. ${failed
+            .slice(0, 3)
+            .map((s) => `${s.name}: ${s.error_json ?? "No error detail retained"}`)
+            .join("; ")}`
+        : "The retained spans report no failure. This does not establish complete application coverage."
+    }`;
     snapshot.commit = null;
     snapshot.filesScanned = 0;
     limitations.push(
@@ -380,6 +498,10 @@ async function collect(
     nextAction =
       "Inspect the failed span evidence or reproduce the request in an available environment.";
   }
+  if (!limitations.some((item) => item.startsWith("EVIDENCE_READY means")))
+    limitations.push(
+      "EVIDENCE_READY means evidence was recorded; it does not mean the question was answered, code was executed by this investigation, or a change was verified.",
+    );
   return {
     snapshot,
     evidence,
@@ -421,7 +543,7 @@ export async function createInvestigation(
           snapshot: snapshotOverride,
           evidence: [] as Omit<InvestigationEvidence, "id">[],
           finding: {
-            summary: "Selected revision snapshot; execution has not completed.",
+            summary: "Execution pending; no code has been executed yet.",
             basis: "source" as const,
             limitations: ["The selected revision has not yet been executed."],
             nextAction: "Execute the selected test against this revision.",

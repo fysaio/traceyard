@@ -710,9 +710,11 @@ export function createRepositoryRoutes(fetcher: typeof fetch = fetch) {
           (b.sha && repo.commit_sha === b.sha ? previous.get(operation.id)?.sourceFlow : undefined),
       }));
       const combined = [...(prior.operations ?? []), ...incoming];
-      const operations = [
+      const uniqueOperations = [
         ...new Map(combined.map((operation) => [operation.id, operation])).values(),
-      ].slice(0, 100);
+      ];
+      const operations = uniqueOperations.slice(0, 100);
+      const operationsTruncated = Boolean(prior.operationsTruncated) || uniqueOperations.length > 100;
       // Runtime evidence can enrich the current successful index, never replace
       // an active/failed newer scan or roll it back to an older commit.
       await c.env.DB.prepare(
@@ -722,7 +724,13 @@ export function createRepositoryRoutes(fetcher: typeof fetch = fetch) {
           b.sha,
           JSON.stringify({
             operations,
+            operationsTruncated,
+            operationsDiscovered: Math.max(
+              Number(prior.operationsDiscovered ?? prior.operations?.length ?? 0),
+              uniqueOperations.length,
+            ),
             filesScanned: Math.max(prior.filesScanned ?? 0, b.filesScanned ?? 0),
+            ...(prior.totalFiles !== undefined ? { totalFiles: prior.totalFiles } : {}),
             warnings: b.warnings ?? [],
           }),
           nowIso(),

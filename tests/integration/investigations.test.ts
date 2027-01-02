@@ -10,7 +10,18 @@ import {
   beginInvestigation,
   recordInvestigationReport,
 } from "../../worker/services/investigation-execution";
-import { getInvestigation } from "../../worker/services/investigation-service";
+import {
+  getInvestigation,
+  getInvestigationStatus,
+} from "../../worker/services/investigation-service";
+import { analyzeRepositoryFiles } from "../../packages/core/src/repository-index.mjs";
+import {
+  beginRepositoryIndex,
+  uploadRepositoryIndexFiles,
+  completeRepositoryIndex,
+  getRepositoryIndex,
+} from "../../worker/services/repository-index-service";
+import { operationKey } from "../../worker/repositories/catalog";
 import {
   investigationRequestSchema,
   type Investigation,
@@ -85,6 +96,44 @@ async function source(a: { projectId: string }) {
       new Date().toISOString(),
     )
     .run();
+}
+async function seedIndex(
+  a: { projectId: string },
+  files: { path: string; content: string }[],
+  coverage?: (coverage: ReturnType<typeof analyzeRepositoryFiles>["coverage"]) => ReturnType<
+    typeof analyzeRepositoryFiles
+  >["coverage"],
+) {
+  const index = analyzeRepositoryFiles(files);
+  await beginRepositoryIndex(env.DB, a.projectId, {
+    snapshotId: index.snapshotId,
+    commit: "a".repeat(40),
+    packages: index.packages,
+    fileCount: index.files.length,
+    coverage: coverage ? coverage(index.coverage) : index.coverage,
+  });
+  for (let i = 0; i < index.files.length; i += 50)
+    await uploadRepositoryIndexFiles(
+      env.DB,
+      a.projectId,
+      index.snapshotId,
+      index.files.slice(i, i + 50),
+    );
+  await completeRepositoryIndex(env.DB, a.projectId, index.snapshotId);
+  return index;
+}
+async function testWithDistinctOperations(a: { projectId: string }) {
+  return seedIndex(a, [
+    { path: "api.ts", content: "export function health() { return 'ok'; }" },
+    ...Array.from({ length: 96 }, (_, i) => ({
+      path: `src/file-${String(i).padStart(3, "0")}.ts`,
+      content: "export const value = 1;",
+    })),
+    ...Array.from({ length: 101 }, (_, i) => ({
+      path: `z/tests/case-${String(i).padStart(3, "0")}.test.ts`,
+      content: "import '../../api'; test('works', () => {});",
+    })),
+  ]);
 }
 describe("shared investigations", () => {
   it("refuses the wrong connected repository before creating an investigation", async () => {
@@ -222,6 +271,327 @@ describe("shared investigations", () => {
         })
       ).status,
     ).toBe(400);
+  });
+  it("reports complete indexed test counts and explicit source-only limits beyond the first page", async () => {
+    const a = await account(992);
+    await source(a);
+    await testWithDistinctOperations(a);
+    const inv = await readSuccess<Investigation>(
+      await call(a, `/api/projects/${a.projectId}/investigations`, {
+        question: "Explain the architecture",
+        outputChars: 2000,
+      }),
+    );
+    expect(inv.status).toBe("EVIDENCE_READY");
+    expect(inv.snapshot.filesScanned).toBe(198);
+    expect(inv.finding.summary).toContain(
+      "Source inventory only; no code was executed and the question was not answered semantically.",
+    );
+    expect(inv.finding.summary).toContain("Traceyard read 198 indexed files");
+    expect(inv.finding.summary).toContain("101 indexed test files");
+    expect(inv.finding.summary).not.toContain("1 test file");
+    expect(inv.finding.limitations).toContain("Partial source coverage");
+    expect(inv.finding.limitations).toContain(
+      "The evidence lists only the first 100 of 198 matching indexed files; counts use the complete index.",
+    );
+    expect(inv.finding.limitations).toContain(
+      "EVIDENCE_READY means evidence was recorded; it does not mean the question was answered, code was executed, or a change was verified.",
+    );
+    expect(
+      inv.evidence.find((item) => item.title === "Repository packages and related tests")?.truncated,
+    ).toBe(true);
+    expect(inv.finding.limitations).toContain(
+      "The repository index evidence payload was truncated; inspect the retained API record for the full bounded page.",
+    );
+    const status = await getInvestigationStatus(
+      env.DB,
+      a.userId,
+      a.projectId,
+      inv.id,
+    );
+    expect(status).toMatchObject({ status: "EVIDENCE_READY", basis: "source" });
+    expect(status.limitations).toContain(
+      "EVIDENCE_READY means evidence was recorded; it does not mean the question was answered, code was executed, or a change was verified.",
+    );
+    const key = await operationKey("api.ts", "GET /health");
+    const targeted = await readSuccess<Investigation>(
+      await call(a, `/api/projects/${a.projectId}/investigations`, {
+        question: "Which tests cover health?",
+        outputChars: 2000,
+        target: { kind: "source", operationKey: key },
+      }),
+    );
+    expect(targeted.finding.summary).toContain("101 related indexed test files");
+    expect(targeted.finding.limitations).toContain(
+      "The evidence lists only the first 100 of 101 related indexed tests; counts use the complete index.",
+    );
+  });
+  it("labels partial index coverage and merges scan and index warnings", async () => {
+    const a = await account(993);
+    await source(a);
+    await seedIndex(
+      a,
+      [
+        { path: "api.ts", content: "export const value = 1;" },
+        { path: "z/tests/api.test.ts", content: "test('works', () => {});" },
+      ],
+      (coverage) => ({
+        ...coverage,
+        scanned: 2,
+        skipped: 1,
+        truncated: true,
+        warnings: ["Discovery stopped at the file limit"],
+      }),
+    );
+    const inv = await readSuccess<Investigation>(
+      await call(a, `/api/projects/${a.projectId}/investigations`, {
+        question: "Inspect coverage",
+        outputChars: 2000,
+      }),
+    );
+    expect(inv.snapshot.filesScanned).toBe(2);
+    expect(inv.finding.summary).toContain("Traceyard read 2 indexed files");
+    expect(inv.finding.summary).toContain("(index coverage is partial)");
+    expect(inv.finding.limitations).toEqual(
+      expect.arrayContaining([
+        "Partial source coverage",
+        "Discovery stopped at the file limit",
+        "The hosted repository index is partial (1 file skipped); repository-wide counts cover indexed files only.",
+      ]),
+    );
+    const index = await getRepositoryIndex(env.DB, a.userId, a.projectId);
+    expect(index?.coverage).toMatchObject({ scanned: 2, skipped: 1, truncated: true });
+    expect(index?.counts).toMatchObject({ indexedFiles: 2, indexedTests: 1, matchingFiles: 2 });
+    expect(index?.fileCount).toBe(2);
+    expect(index?.page.filesTruncated).toBe(false);
+  });
+  it("does not promote inconsistent coverage metadata to the complete indexed-file count", async () => {
+    const a = await account(994);
+    await source(a);
+    await seedIndex(
+      a,
+      [
+        { path: "api.ts", content: "export const value = 1;" },
+        { path: "z/tests/api.test.ts", content: "test('works', () => {});" },
+      ],
+      (coverage) => ({ ...coverage, scanned: 1, skipped: 0, truncated: false }),
+    );
+    const inv = await readSuccess<Investigation>(
+      await call(a, `/api/projects/${a.projectId}/investigations`, {
+        question: "Inspect inconsistent coverage",
+        outputChars: 2000,
+      }),
+    );
+    expect(inv.snapshot.filesScanned).toBe(2);
+    expect(inv.finding.summary).toContain("Traceyard read 2 indexed files");
+    expect(inv.finding.summary).toContain("(index coverage is partial)");
+    expect(inv.finding.limitations).toContain(
+      "Index coverage metadata reported 1 scanned file, but the complete index contains 2 indexed files; repository-wide counts use the complete index.",
+    );
+    expect(inv.finding.limitations).toContain(
+      "The hosted repository index is partial; repository-wide counts cover indexed files only.",
+    );
+  });
+  it("persists authoritative indexed-file counts in source operation evidence", async () => {
+    const a = await account(9941);
+    await source(a);
+    await seedIndex(a, [
+      { path: "api.ts", content: "export const value = 1;" },
+      { path: "z/tests/api.test.ts", content: "test('works', () => {});" },
+    ]);
+    const inv = await readSuccess<Investigation>(
+      await call(a, `/api/projects/${a.projectId}/investigations`, {
+        question: "Inspect source operations with complete index coverage",
+        outputChars: 2000,
+      }),
+    );
+    expect(inv.snapshot.filesScanned).toBe(2);
+    expect(inv.finding.summary).toContain("Traceyard read 2 indexed files");
+    const stored = await env.DB.prepare(
+      "SELECT content_json FROM investigation_evidence WHERE investigation_id=? AND title='Indexed source operations'",
+    )
+      .bind(inv.id)
+      .first<{ content_json: string }>();
+    expect(stored).not.toBeNull();
+    const content = JSON.parse(stored!.content_json) as { snapshot: { filesScanned: number } };
+    expect(content.snapshot.filesScanned).toBe(inv.snapshot.filesScanned);
+    expect(content.snapshot.filesScanned).toBe(2);
+  });
+  it("does not describe scan-only evidence as indexed files", async () => {
+    const a = await account(995);
+    const inv = await readSuccess<Investigation>(
+      await call(a, `/api/projects/${a.projectId}/investigations`, {
+        question: "Inspect an unindexed repository",
+      }),
+    );
+    expect(inv.finding.summary).toContain("Traceyard hasn’t finished reading this repository yet.");
+    expect(inv.finding.summary).not.toContain("indexed file");
+    const sourceOnly = await account(9951);
+    await source(sourceOnly);
+    const scanned = await readSuccess<Investigation>(
+      await call(sourceOnly, `/api/projects/${sourceOnly.projectId}/investigations`, {
+        question: "Inspect scan-only source",
+      }),
+    );
+    expect(scanned.finding.summary).toContain(
+      "Traceyard scanned 1 source file and mapped 1 discovered function",
+    );
+    expect(scanned.finding.summary).not.toContain("indexed file");
+  });
+  it("reports partial operation discovery from structured scan metadata when warnings are full", async () => {
+    const a = await account(996);
+    await source(a);
+    const scan = {
+      filesScanned: 1,
+      warnings: Array.from({ length: 20 }, (_, i) => `Discovery warning ${i + 1}`),
+      operations: Array.from({ length: 100 }, (_, i) => ({
+        name: `operation${i + 1}`,
+        file: `src/file-${i + 1}.ts`,
+        line: i + 1,
+        calls: ["load"],
+      })),
+      operationsTruncated: true,
+      operationsDiscovered: 101,
+    };
+    await env.DB.prepare("UPDATE project_repositories SET scan_json=? WHERE project_id=?")
+      .bind(JSON.stringify(scan), a.projectId)
+      .run();
+    const inv = await readSuccess<Investigation>(
+      await call(a, `/api/projects/${a.projectId}/investigations`, {
+        question: "Inspect partial operation discovery",
+        outputChars: 2000,
+      }),
+    );
+    expect(inv.finding.summary).toContain(
+      "mapped 100 discovered functions (operation discovery is partial; only the first 100 are retained)",
+    );
+    expect(inv.finding.limitations).toContain(
+      "Repository operation discovery is partial; only the first 100 discovered operations were retained.",
+    );
+    expect(
+      inv.finding.limitations.filter(
+        (item) => item === "The evidence contains the first 30 operations.",
+      ),
+    ).toHaveLength(1);
+    expect(inv.finding.limitations).toContain("Discovery warning 20");
+  });
+  it("deduplicates warnings, retains merge limits, and discloses truncated status limitations", async () => {
+    const a = await account(997);
+    await source(a);
+    const scan = {
+      filesScanned: 1,
+      warnings: Array.from({ length: 25 }, (_, i) => `scan warning ${i + 1}`),
+      operations: [{ name: "GET /health", file: "api.ts", line: 5, calls: ["load"] }],
+    };
+    await env.DB.prepare("UPDATE project_repositories SET scan_json=? WHERE project_id=?")
+      .bind(JSON.stringify(scan), a.projectId)
+      .run();
+    await seedIndex(
+      a,
+      [{ path: "api.ts", content: "export const value = 1;" }],
+      (coverage) => ({
+        ...coverage,
+        warnings: [
+          "scan warning 1",
+          ...Array.from({ length: 19 }, (_, i) => `index warning ${i + 2}`),
+        ],
+      }),
+    );
+    const inv = await readSuccess<Investigation>(
+      await call(a, `/api/projects/${a.projectId}/investigations`, {
+        question: "Inspect retained warnings",
+        outputChars: 2000,
+      }),
+    );
+    const warningLimitations = inv.finding.limitations.filter((item) =>
+      /^(scan warning|index warning)/.test(item),
+    );
+    expect(warningLimitations).toHaveLength(39);
+    expect(new Set(warningLimitations).size).toBe(39);
+    expect(warningLimitations.filter((item) => item === "scan warning 1")).toHaveLength(1);
+    expect(warningLimitations).not.toContain("scan warning 21");
+    expect(inv.snapshot.warnings).toHaveLength(39);
+    const status = await getInvestigationStatus(env.DB, a.userId, a.projectId, inv.id);
+    expect(status.limitations).toHaveLength(5);
+    expect(status.limitations[0]).toContain("EVIDENCE_READY means evidence was recorded");
+    expect(status.limitationsTruncated).toBe(true);
+  });
+  it("reports bounded check evidence truncation in finding limitations", async () => {
+    const a = await account(998);
+    await source(a);
+    await env.DB.prepare(
+      "INSERT INTO repository_jobs(id,project_id,commit_sha,source,phase,status,events_json,updated_at) VALUES('check-large',?,?,'local','test','FAILED',?,?)",
+    )
+      .bind(
+        a.projectId,
+        "a".repeat(40),
+        JSON.stringify(
+          Array.from({ length: 30 }, () => ({
+            message: "failed",
+            detail: "x".repeat(1000),
+          })),
+        ),
+        new Date().toISOString(),
+      )
+      .run();
+    const inv = await readSuccess<Investigation>(
+      await call(a, `/api/projects/${a.projectId}/investigations`, {
+        question: "Inspect a large check log",
+        target: { kind: "check", ref: "check-large" },
+        outputChars: 2000,
+      }),
+    );
+    const checkEvidence = inv.evidence.find((item) => item.title === "Reported repository check");
+    expect(checkEvidence?.truncated).toBe(true);
+    const stored = (await env.DB.prepare(
+      "SELECT content_json,truncated FROM investigation_evidence WHERE investigation_id=? AND title='Reported repository check'",
+    )
+      .bind(inv.id)
+      .first<{ content_json: string; truncated: number }>())!;
+    expect(stored.truncated).toBe(1);
+    expect((JSON.parse(stored.content_json) as { events_json: string }).events_json).toHaveLength(
+      8000,
+    );
+    expect(inv.finding.limitations).toContain(
+      "The repository check evidence payload was truncated; inspect the retained evidence for the bounded preview.",
+    );
+  });
+  it("limits trace inspection and failed counts to the first 100 spans", async () => {
+    const a = await account(999);
+    const traceId = "trace-over-100";
+    const start = Date.now();
+    await env.DB.batch(
+      Array.from({ length: 101 }, (_, i) =>
+        env.DB.prepare(
+          "INSERT INTO trace_spans(project_id,trace_id,span_id,name,kind,status,started_at,attributes_json,error_json,received_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        ).bind(
+          a.projectId,
+          traceId,
+          `span-${String(i).padStart(3, "0")}`,
+          `span ${i}`,
+          "internal",
+          i === 0 || i === 50 || i === 100 ? "FAILED" : "OK",
+          new Date(start + i).toISOString(),
+          "{}",
+          i === 0 || i === 50 || i === 100 ? "boom" : null,
+          new Date(start + i).toISOString(),
+        ),
+      ),
+    );
+    const inv = await readSuccess<Investigation>(
+      await call(a, `/api/projects/${a.projectId}/investigations`, {
+        question: "Inspect a large trace",
+        target: { kind: "trace", ref: traceId },
+        outputChars: 2000,
+      }),
+    );
+    expect(inv.finding.summary).toContain("2 failed span(s) recorded in the first 100 spans");
+    expect(inv.finding.limitations).toContain(
+      "Only the first 100 recorded spans were inspected; failed-span counts are partial.",
+    );
+    expect(inv.evidence.find((item) => item.title === "Recorded trace spans")?.truncated).toBe(
+      true,
+    );
   });
 });
 

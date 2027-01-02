@@ -17,6 +17,7 @@ async function account(id = 950) {
     }),
     session = await createUserSession(env.DB, user.id, new Request(ORIGIN));
   return {
+    userId: user.id,
     cookie: (await createSession()).cookie + "; ty_auth_session=" + session.token,
     projectId: (await getDefaultProjectId(env.DB, user.id))!,
   };
@@ -369,7 +370,198 @@ describe("authenticated remote MCP", () => {
     expect((retained.structuredContent as { investigationId: string }).investigationId).toBe(
       data.investigationId,
     );
+    expect((retained.structuredContent as { statusMeaning: string }).statusMeaning).toContain(
+      "EVIDENCE_READY does not itself establish",
+    );
     await next.c.close();
+  });
+  it("qualifies EVIDENCE_READY in recent investigation items", async () => {
+    const a = await connect();
+    const remote = client(a.token.access_token);
+    await remote.c.connect(remote.transport);
+    try {
+      const created = await remote.c.callTool({
+        name: "investigate",
+        arguments: { question: "Inspect available source" },
+      });
+      expect(created.isError).not.toBe(true);
+      const investigationId = (created.structuredContent as { investigationId: string })
+        .investigationId;
+      const recent = await remote.c.callTool({
+        name: "inspect",
+        arguments: { section: "recent" },
+      });
+      expect(recent.isError).not.toBe(true);
+      const packet = recent.structuredContent as {
+        status: string;
+        items: { id: string; status: string; statusMeaning: string }[];
+      };
+      expect(packet.status).toBe("AVAILABLE");
+      const evidenceItems = packet.items.filter((item) => item.status === "EVIDENCE_READY");
+      expect(evidenceItems.length).toBeGreaterThan(0);
+      const item = packet.items.find((candidate) => candidate.id === investigationId);
+      expect(item?.status).toBe("EVIDENCE_READY");
+      for (const evidenceItem of evidenceItems)
+        expect(evidenceItem.statusMeaning).toContain("EVIDENCE_READY does not itself establish");
+      expect(item?.statusMeaning).toContain(
+        "the question was answered, code was executed, or a change was verified",
+      );
+      const content = recent.content as { type: string; text: string }[];
+      const wire = JSON.parse(content[0]!.text) as typeof packet;
+      expect(
+        wire.items.find((candidate) => candidate.id === investigationId)?.statusMeaning,
+      ).toBe(item?.statusMeaning);
+    } finally {
+      await remote.c.close();
+    }
+  });
+  it("preserves EVIDENCE_READY and BLOCKED assurance semantics under tight MCP budgets", async () => {
+    const a = await connect();
+    const remote = client(a.token.access_token);
+    await remote.c.connect(remote.transport);
+    const assertAssurance = (
+      response: Awaited<ReturnType<typeof remote.c.callTool>>,
+      status: string,
+      meaning: string,
+    ) => {
+      expect(response.isError).not.toBe(true);
+      const packet = response.structuredContent as {
+        status: string;
+        statusMeaning: string;
+        omitted: boolean;
+        limitationsTruncated?: boolean;
+      };
+      expect(packet.status).toBe(status);
+      expect(packet.statusMeaning).toContain(meaning);
+      const content = response.content as { type: string; text: string }[];
+      const wire = JSON.parse(content[0]!.text) as {
+        status: string;
+        statusMeaning: string;
+        limitations?: string[];
+        limitationsTruncated?: boolean;
+      };
+      expect(wire.status).toBe(status);
+      expect(wire.statusMeaning).toBe(packet.statusMeaning);
+      expect(JSON.stringify(wire).length * 2 + 200).toBeLessThanOrEqual(1000);
+      return { packet, wire };
+    };
+    try {
+      const source = await remote.c.callTool({
+        name: "investigate",
+        arguments: {
+          question: "Inspect source analysis under a tight budget",
+          mode: "analyze",
+          outputChars: 1000,
+        },
+      });
+      assertAssurance(source, "EVIDENCE_READY", "EVIDENCE_READY does not itself establish");
+      const investigationId = (source.structuredContent as { investigationId: string })
+        .investigationId;
+      const now = new Date().toISOString();
+      await env.DB.batch([
+        env.DB.prepare(
+          "INSERT INTO repository_jobs(id,project_id,commit_sha,source,phase,status,events_json,updated_at) VALUES('mcp-check',?,?,'local','test','FAILED',?,?)",
+        ).bind(
+          a.projectId,
+          "a".repeat(40),
+          JSON.stringify([{ message: "Assertion failed" }]),
+          now,
+        ),
+        env.DB.prepare(
+          "INSERT INTO trace_spans(project_id,trace_id,span_id,name,kind,status,started_at,attributes_json,error_json,received_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        ).bind(
+          a.projectId,
+          "mcp-trace",
+          "mcp-span",
+          "request",
+          "server",
+          "FAILED",
+          now,
+          "{}",
+          "boom",
+          now,
+        ),
+      ]);
+      const check = await remote.c.callTool({
+        name: "investigate",
+        arguments: {
+          question: "Inspect check analysis under a tight budget",
+          mode: "analyze",
+          target: { kind: "check", ref: "mcp-check" },
+          outputChars: 1000,
+        },
+      });
+      assertAssurance(check, "EVIDENCE_READY", "EVIDENCE_READY does not itself establish");
+      const trace = await remote.c.callTool({
+        name: "investigate",
+        arguments: {
+          question: "Inspect trace analysis under a tight budget",
+          mode: "analyze",
+          target: { kind: "trace", ref: "mcp-trace" },
+          outputChars: 1000,
+        },
+      });
+      assertAssurance(trace, "EVIDENCE_READY", "EVIDENCE_READY does not itself establish");
+      const hugeLimitations = Array.from(
+        { length: 5 },
+        (_, i) => "Retained limitation " + (i + 1) + ": " + "detail ".repeat(30),
+      );
+      await env.DB.prepare(
+        "UPDATE investigations SET status='EVIDENCE_READY',finding_json=? WHERE id=?",
+      )
+        .bind(
+          JSON.stringify({
+            summary:
+              "Executed focused test failed (not repository-wide verification): " +
+              "detail ".repeat(30),
+            basis: "observed",
+            limitations: hugeLimitations,
+            nextAction: "Inspect the failure evidence.",
+          }),
+          investigationId,
+        )
+        .run();
+      const executed = await remote.c.callTool({
+        name: "inspect",
+        arguments: { investigationId, section: "status", outputChars: 1000 },
+      });
+      const { packet: executedPacket, wire: executedWire } = assertAssurance(
+        executed,
+        "EVIDENCE_READY",
+        "EVIDENCE_READY does not itself establish",
+      );
+      expect(executedPacket.omitted).toBe(true);
+      expect(executedPacket.limitationsTruncated).toBe(true);
+      expect(executedWire.limitationsTruncated).toBe(true);
+      expect(executedWire.limitations?.length ?? 0).toBeLessThan(5);
+      await env.DB.prepare("UPDATE investigations SET status='BLOCKED',finding_json=? WHERE id=?")
+        .bind(
+          JSON.stringify({
+            summary:
+              "Blocked focused test attempt; the selected test did not run: Runner prerequisites unavailable",
+            basis: "observed",
+            limitations: hugeLimitations,
+            nextAction: "Resolve the prerequisite.",
+          }),
+          investigationId,
+        )
+        .run();
+      const blocked = await remote.c.callTool({
+        name: "inspect",
+        arguments: { investigationId, section: "status", outputChars: 1000 },
+      });
+      const { packet: blockedPacket, wire: blockedWire } = assertAssurance(
+        blocked,
+        "BLOCKED",
+        "BLOCKED means execution did not complete",
+      );
+      expect(blockedPacket.statusMeaning).not.toContain("EVIDENCE_READY");
+      expect(blockedPacket.limitationsTruncated).toBe(true);
+      expect(blockedWire.limitationsTruncated).toBe(true);
+      expect(blockedWire.limitations?.length ?? 0).toBeLessThan(5);
+    } finally {
+      await remote.c.close();
+    }
   });
   it("rejects authorization-code replay and rotates refresh tokens without widening scope", async () => {
     const a = await connect("investigations:read");
