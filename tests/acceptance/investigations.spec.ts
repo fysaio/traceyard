@@ -143,7 +143,9 @@ test("connected developer investigates, inspects bounded evidence and opens agen
   await expect(page.locator("#evidence pre").getByText("Expected 42, received 41")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Verify a fix" })).toBeVisible();
   await page.getByRole("link", { name: "Agents", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Connect an agent" })).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Set up Traceyard in a repository" }),
+  ).toBeVisible();
   await expect(page.getByText("http://localhost:5173/mcp", { exact: true })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
@@ -441,9 +443,12 @@ test("a new account can open agent setup before choosing a repository", async ({
   await expect(page.getByRole("heading", { name: "Start with a repository" })).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
   await page.getByRole("link", { name: "Agents" }).click();
-  await expect(page.getByRole("heading", { name: "Connect an agent" })).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Set up Traceyard in a repository" }),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Copy command" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Copy URL" })).toBeVisible();
-  await expect(page.getByRole("status")).toContainText("What happens next");
+  await expect(page.getByRole("status")).toContainText("What setup changes");
   await expect(page.getByRole("link", { name: "Review access" })).toHaveAttribute(
     "href",
     "#agent-access",
