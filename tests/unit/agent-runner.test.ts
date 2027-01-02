@@ -395,8 +395,12 @@ it("computes a deterministic runnerConfig in runFlakiness when Vitest configurat
     const { indexRepository } = await import("../../packages/core/src/repository-index.mjs");
     const { prepareTargetedTest } = await import("../../packages/core/src/test-evidence.mjs");
     const { createHash } = await import("node:crypto");
-    const { canonicalJson } = await import("../../packages/core/src/contract-compatibility.mjs");
-    const prepared = await prepareTargetedTest(repo, await indexRepository(repo), plan);
+    const { canonicalJson } = await import("../../shared/contracts/evidence");
+    const prepared = await prepareTargetedTest(repo, await indexRepository(repo), {
+      ...plan,
+      investigationId: "inv_flake_test",
+      requestId: "req_flake_test",
+    });
     if (!("runnerConfig" in prepared) || !prepared.runnerConfig)
       throw new Error("Expected prepared Vitest runnerConfig");
     const expectedDigest = createHash("sha256")
