@@ -39,6 +39,10 @@ jobs:
           cache-dependency-path: |
             **/package-lock.json
             .traceyard-runner/runner/package/package-lock.json
+      - name: Install pnpm@9.1.0 with Corepack
+        run: |
+          corepack enable pnpm
+          corepack install --global pnpm@9.1.0
       - name: Install runner dependencies
         run: npm ci --prefix .traceyard-runner/runner/package --omit=dev --ignore-scripts --no-audit --no-fund --prefer-offline
       - name: Prepare trusted runner
@@ -46,6 +50,7 @@ jobs:
       - name: Discover, build and test
         env:
           CI: 'true'
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
           NPM_CONFIG_PREFER_OFFLINE: 'true'
           NPM_CONFIG_AUDIT: 'false'
           NPM_CONFIG_FUND: 'false'
