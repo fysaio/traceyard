@@ -167,7 +167,7 @@ node /path/to/traceyard/agent/cli.mjs run .
 The runner steps are also packaged as a composite action, [`action/action.yml`](../action/action.yml):
 
 ```yaml
-  - uses: fysaio/traceyard/action@9e0f03c88009cb72dc2a650407605f190baf0357
+  - uses: fysaio/traceyard/action@90dbd517242b04536006f69c5b2f2a20b6fcfe08
   with:
     run-request: ${{ inputs.run_request }}
     origin: https://YOUR_TRACEYARD_HOST
