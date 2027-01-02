@@ -42,12 +42,26 @@ import { agentKeepAliveStream } from "./keep-alive";
 import { agentResult } from "../../packages/core/src/agent-result.mjs";
 
 const budget = z.number().int().min(1000).max(12000).default(4000);
+const STATUS_MEANING: Record<string, string> = {
+  ANALYZING: "Evidence collection is in progress; no conclusion is established yet.",
+  EXECUTING: "Execution was dispatched; completion and a result are not established yet.",
+  EVIDENCE_READY:
+    "Evidence was recorded only; EVIDENCE_READY does not itself establish that the question was answered, code was executed, or a change was verified.",
+  BLOCKED:
+    "BLOCKED means execution did not complete; the requested test result or change verification was not established.",
+  CANCELLED: "The investigation was cancelled; no result or verification is established.",
+  FAILED: "The investigation failed; no result or verification is established.",
+};
+function statusMeaning(status: string) {
+  return STATUS_MEANING[status] ?? "The status alone does not establish a result or verification.";
+}
 // Shared with the local `traceyard mcp` server so both bound output the same way.
 const result = agentResult;
 function brief(inv: Awaited<ReturnType<typeof getInvestigation>>, origin: string) {
   return {
     investigationId: inv.id,
     status: inv.status,
+    statusMeaning: statusMeaning(inv.status),
     summary: inv.finding.summary,
     basis: inv.finding.basis,
     limitations: inv.finding.limitations,
@@ -331,7 +345,7 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
     "investigate",
     {
       description:
-        "Inspect stored source or failure evidence; optionally execute a supported existing test. Returns a durable investigation ID and bounded finding.",
+        "Inspect stored source or failure evidence without executing code (analyze returns source inventory only, not a semantic answer); optionally execute a supported existing test. Returns a durable investigation ID and bounded finding.",
       inputSchema: {
         projectId: projectSelection,
         question: z.string().min(3).max(1000),
@@ -466,6 +480,7 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
                 items: list.slice(0, 8).map((i) => ({
                   id: i.id,
                   status: i.status,
+                  statusMeaning: statusMeaning(i.status),
                   summary: i.finding.summary.slice(0, 180),
                 })),
                 summary: `${list.length} recent investigation(s).`,
@@ -568,13 +583,14 @@ export function createAgentServer(c: Context<AppEnv>, principal: AgentPrincipal)
             );
           }
           if (args.section === "status") {
+            const status = await getInvestigationStatus(
+              c.env.DB,
+              principal.userId,
+              principal.projectId,
+              args.investigationId,
+            );
             return result(
-              await getInvestigationStatus(
-                c.env.DB,
-                principal.userId,
-                principal.projectId,
-                args.investigationId,
-              ),
+              { ...status, statusMeaning: statusMeaning(status.status) },
               args.outputChars,
             );
           }

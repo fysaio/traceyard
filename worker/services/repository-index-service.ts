@@ -157,6 +157,8 @@ export async function completeRepositoryIndex(
 
   return { snapshotId, complete: true, systemSnapshotId };
 }
+const INDEX_PAGE_LIMIT = 100;
+
 export async function getRepositoryIndex(
   db: D1Database,
   userId: string,
@@ -174,37 +176,101 @@ export async function getRepositoryIndex(
     .first<{ snapshot_id: string; manifest_json: string }>();
   if (!row) return null;
   const manifest = repositoryIndexManifestSchema.parse(JSON.parse(row.manifest_json));
-  const files = await db
-    .prepare(
-      "SELECT metadata_json FROM repository_index_files WHERE project_id=? AND snapshot_id=? AND (? IS NULL OR path=?) AND (?=0 OR json_extract(metadata_json,'$.isTest')=1) ORDER BY path LIMIT 101",
-    )
-    .bind(projectId, row.snapshot_id, path ?? null, path ?? null, Number(testsOnly))
-    .all<{ metadata_json: string }>();
-  const tests = path
-    ? await db
-        .prepare(
-          `WITH RECURSIVE affected(path) AS (
+  const fileFilter =
+    "project_id=? AND snapshot_id=? AND (? IS NULL OR path=?) AND (?=0 OR json_extract(metadata_json,'$.isTest')=1)";
+  const fileFilterBindings = [
+    projectId,
+    row.snapshot_id,
+    path ?? null,
+    path ?? null,
+    Number(testsOnly),
+  ] as const;
+  const [files, fileCount, indexedFileCount, testCount] = await Promise.all([
+    db
+      .prepare(
+        `SELECT metadata_json FROM repository_index_files WHERE ${fileFilter} ORDER BY path LIMIT ${INDEX_PAGE_LIMIT + 1}`,
+      )
+      .bind(...fileFilterBindings)
+      .all<{ metadata_json: string }>(),
+    db
+      .prepare(`SELECT COUNT(*) AS n FROM repository_index_files WHERE ${fileFilter}`)
+      .bind(...fileFilterBindings)
+      .first<{ n: number }>(),
+    db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM repository_index_files WHERE project_id=? AND snapshot_id=?",
+      )
+      .bind(projectId, row.snapshot_id)
+      .first<{ n: number }>(),
+    db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM repository_index_files WHERE project_id=? AND snapshot_id=? AND json_extract(metadata_json,'$.isTest')=1",
+      )
+      .bind(projectId, row.snapshot_id)
+      .first<{ n: number }>(),
+  ]);
+  let relatedTests: IndexedFile[] = [];
+  let relatedTestCount = 0;
+  if (path) {
+    const affected = `WITH RECURSIVE affected(path) AS (
     SELECT path FROM repository_index_files WHERE project_id=? AND snapshot_id=? AND path=?
     UNION
     SELECT f.path FROM repository_index_files f,json_each(f.metadata_json,'$.imports') i JOIN affected a ON json_extract(i.value,'$.resolved')=a.path WHERE f.project_id=? AND f.snapshot_id=?
-  ) SELECT f.metadata_json FROM repository_index_files f JOIN affected a ON a.path=f.path WHERE f.project_id=? AND f.snapshot_id=? AND json_extract(f.metadata_json,'$.isTest')=1 ORDER BY f.path LIMIT 101`,
+  )`;
+    const bindings = [
+      projectId,
+      row.snapshot_id,
+      path,
+      projectId,
+      row.snapshot_id,
+      projectId,
+      row.snapshot_id,
+    ] as const;
+    const [relatedPage, relatedCount] = await Promise.all([
+      db
+        .prepare(
+          `${affected} SELECT f.metadata_json FROM repository_index_files f JOIN affected a ON a.path=f.path WHERE f.project_id=? AND f.snapshot_id=? AND json_extract(f.metadata_json,'$.isTest')=1 ORDER BY f.path LIMIT ${INDEX_PAGE_LIMIT + 1}`,
         )
-        .bind(
-          projectId,
-          row.snapshot_id,
-          path,
-          projectId,
-          row.snapshot_id,
-          projectId,
-          row.snapshot_id,
+        .bind(...bindings)
+        .all<{ metadata_json: string }>(),
+      db
+        .prepare(
+          `${affected} SELECT COUNT(*) AS n FROM repository_index_files f JOIN affected a ON a.path=f.path WHERE f.project_id=? AND f.snapshot_id=? AND json_extract(f.metadata_json,'$.isTest')=1`,
         )
-        .all<{ metadata_json: string }>()
-    : null;
+        .bind(...bindings)
+        .first<{ n: number }>(),
+    ]);
+    relatedTests = relatedPage.results
+      .slice(0, INDEX_PAGE_LIMIT)
+      .map((f) => JSON.parse(f.metadata_json) as IndexedFile);
+    relatedTestCount = relatedCount?.n ?? 0;
+  }
+  const indexedFiles = files.results
+    .slice(0, INDEX_PAGE_LIMIT)
+    .map((f) => JSON.parse(f.metadata_json) as IndexedFile);
+  const matchingFiles = fileCount?.n ?? 0;
+  const completeIndexedFiles = indexedFileCount?.n ?? 0;
+  const indexedTests = testCount?.n ?? 0;
+  const filesTruncated = matchingFiles > INDEX_PAGE_LIMIT;
+  const relatedTestsTruncated = relatedTestCount > INDEX_PAGE_LIMIT;
   return {
     ...manifest,
-    files: files.results.slice(0, 100).map((f) => JSON.parse(f.metadata_json) as IndexedFile),
-    relatedTests:
-      tests?.results.slice(0, 100).map((f) => JSON.parse(f.metadata_json) as IndexedFile) ?? [],
-    truncated: files.results.length > 100 || (tests?.results.length ?? 0) > 100,
+    fileCount: completeIndexedFiles,
+    files: indexedFiles,
+    relatedTests,
+    counts: {
+      indexedFiles: completeIndexedFiles,
+      indexedTests,
+      matchingFiles,
+      relatedTests: relatedTestCount,
+    },
+    page: {
+      limit: INDEX_PAGE_LIMIT,
+      returnedFiles: indexedFiles.length,
+      returnedRelatedTests: relatedTests.length,
+      filesTruncated,
+      relatedTestsTruncated,
+    },
+    truncated: filesTruncated || relatedTestsTruncated,
   };
 }

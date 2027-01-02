@@ -114,6 +114,8 @@ export async function scanRepository(
           status,
           JSON.stringify({
             operations: operations.slice(0, 100),
+            operationsTruncated: operations.length > 100,
+            operationsDiscovered: operations.length,
             filesScanned,
             totalFiles: candidates.length,
             warnings: warnings.slice(0, 20),

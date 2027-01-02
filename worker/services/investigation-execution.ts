@@ -461,16 +461,39 @@ export async function recordInvestigationReport(
     (report.failures[0]
       ? " " + report.failures[0].name + ": " + report.failures[0].message.slice(0, 1000)
       : "");
+  const partiallyExecutedBlocked =
+    report.status === "BLOCKED" &&
+    (report.counts.passed > 0 ||
+      report.counts.failed > 0 ||
+      report.checks?.some((check) => check.status !== "BLOCKED"));
+  const outcomeLabel = report.flakeRuns
+    ? report.status === "BLOCKED"
+      ? "Blocked focused flakiness check; not all test attempts ran: "
+      : "Recorded focused flakiness attempts (not repository-wide verification): "
+    : report.status === "SUCCEEDED"
+      ? "Executed focused test passed (not repository-wide verification): "
+      : report.status === "FAILED"
+        ? "Executed focused test failed (not repository-wide verification): "
+        : partiallyExecutedBlocked
+          ? "Blocked focused test attempt after partial execution; some selected checks ran, but the aggregate attempt did not complete: "
+          : "Blocked focused test attempt; the selected test did not run: ";
   const finding = {
-    summary: String(
+    summary: `${outcomeLabel}${String(
       redact(report.flakeRuns ? flakinessOutcome(report.flakeRuns).summary : summary),
-    ),
+    )}`,
     basis: "observed",
     limitations: [
       ...(report.truncated
         ? ["Failure evidence was truncated; not all details are retained."]
         : []),
-      "These results cover the selected test execution, not the entire application.",
+      ...(report.status === "BLOCKED"
+        ? [
+            "BLOCKED means execution did not complete; the requested test result or change verification is not established.",
+          ]
+        : [
+            "These results cover the selected test execution, not the entire application.",
+            "EVIDENCE_READY means evidence was recorded; it does not mean the question was answered, code was executed beyond the recorded attempt, or the wider change was verified.",
+          ]),
     ],
     nextAction: plan.flakeCandidate
       ? "Compare the attempts for each commit. Use the recorded counts and conditions when interpreting the result."

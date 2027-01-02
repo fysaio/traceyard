@@ -133,6 +133,8 @@ export function agentResult(value, limit = 4000) {
     if (Array.isArray(array))
       while (array.length > 1 && size() > limit) {
         array.pop();
+        if (key === "limitations" && "limitationsTruncated" in packet)
+          packet.limitationsTruncated = true;
         packet.omitted = true;
       }
   }
@@ -140,6 +142,8 @@ export function agentResult(value, limit = 4000) {
     if (size() <= limit) break;
     if (key in packet) {
       delete packet[key];
+      if (key === "limitations" && "limitationsTruncated" in packet)
+        packet.limitationsTruncated = true;
       packet.omitted = true;
     }
   }

@@ -167,6 +167,110 @@ describe("repository connection and execution evidence", () => {
     expect(state).not.toContain("private-source-marker");
     expect(state).not.toContain("PRIVATE KEY");
   });
+  it("persists operation truncation when preceding warnings fill the warning cap", async () => {
+    const a = await account(812);
+    const pair = await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"],
+    );
+    const pem =
+      "-----BEGIN PRIVATE KEY-----\n" +
+      btoa(
+        String.fromCharCode(
+          ...new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey)),
+        ),
+      ) +
+      "\n-----END PRIVATE KEY-----";
+    const configured = {
+      ...env,
+      GITHUB_APP_ID: "123",
+      GITHUB_APP_PRIVATE_KEY: pem,
+      SOURCE_SCAN_FILE_LIMIT: "60",
+      SOURCE_SCAN_FILE_BYTES: "16000",
+    };
+    await env.DB.prepare(
+      "INSERT INTO project_repositories(project_id,full_name,default_branch,status,updated_at) VALUES(?,'repository-812/app','main','DISCOVERING',?)",
+    )
+      .bind(a.projectId, new Date().toISOString())
+      .run();
+    const fetcher: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/users/repository-812/installation"))
+        return Response.json({
+          id: 8,
+          app_id: 123,
+          account: { id: 812, login: "repository-812", type: "User" },
+          suspended_at: null,
+        });
+      if (url.endsWith("/access_tokens")) return Response.json({ token: "fixture-token" });
+      if (url.includes("/commits/")) return Response.json({ sha: "a".repeat(40) });
+      if (url.includes("/git/trees/"))
+        return Response.json({
+          truncated: false,
+          tree: [
+            ...Array.from({ length: 20 }, (_, i) => ({
+              path: `api/fail-${String(i).padStart(2, "0")}.ts`,
+              type: "blob",
+              size: 100,
+              sha: `bad-${i}`,
+            })),
+            ...Array.from({ length: 40 }, (_, i) => ({
+              path: `api/route-${String(i).padStart(2, "0")}.ts`,
+              type: "blob",
+              size: 100,
+              sha: `good-${i}`,
+            })),
+          ],
+        });
+      if (url.includes("/git/blobs/bad-"))
+        return Response.json({ encoding: "utf-8", content: "unsupported" });
+      if (url.includes("/git/blobs/good-"))
+        return Response.json({
+          encoding: "base64",
+          content: btoa(
+            "app.get('/first', () => load());\napp.get('/second', () => load());\napp.get('/third', () => load());",
+          ),
+        });
+      throw Error("Unexpected GitHub request: " + url);
+    };
+    const step = {
+      do: async (_name: string, _options: unknown, fn: () => Promise<unknown>) => fn(),
+    } as unknown as WorkflowStep;
+    await scanRepository(
+      configured,
+      {
+        project_id: a.projectId,
+        installation_id: 8,
+        full_name: "repository-812/app",
+        default_branch: "main",
+      },
+      fetcher,
+      step,
+    );
+    const row = await env.DB.prepare(
+      "SELECT scan_json,status FROM project_repositories WHERE project_id=?",
+    )
+      .bind(a.projectId)
+      .first<{ scan_json: string; status: string }>();
+    expect(row?.status).toBe("DISCOVERED");
+    const scan = JSON.parse(row!.scan_json) as {
+      operations: unknown[];
+      warnings: string[];
+      operationsTruncated: boolean;
+      operationsDiscovered: number;
+    };
+    expect(scan.operations).toHaveLength(100);
+    expect(scan.operationsTruncated).toBe(true);
+    expect(scan.operationsDiscovered).toBe(120);
+    expect(scan.warnings).toHaveLength(20);
+    expect(scan.warnings.join(" ")).not.toContain("limited to 100 operations");
+  });
   it.each([
     "existing",
     "reinstalled",

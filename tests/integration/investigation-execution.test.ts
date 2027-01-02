@@ -224,7 +224,13 @@ describe("investigation execution lifecycle", () => {
     await recordInvestigationReport(env.DB, a.projectId, a.inv.id, report);
     const inv = await getInvestigation(env.DB, a.userId, a.projectId, a.inv.id);
     expect(inv.status).toBe("EVIDENCE_READY");
+    expect(inv.finding.summary).toContain(
+      "Executed focused test failed (not repository-wide verification):",
+    );
     expect(inv.finding.summary).toContain("preserves context");
+    expect(inv.finding.limitations).toContain(
+      "EVIDENCE_READY means evidence was recorded; it does not mean the question was answered, code was executed beyond the recorded attempt, or the wider change was verified.",
+    );
     expect(inv.evidence.filter((e) => e.kind === "diagnostic")).toHaveLength(1);
     expect(inv.execution?.evidence).toMatchObject({
       schemaVersion: 1,
@@ -700,6 +706,12 @@ describe("investigation execution lifecycle", () => {
       claim: "FOCUSED_PASS",
       revision: { environmentFingerprint: manifest.investigation.runnerSettingsFingerprint },
     });
+    const storedInv = await getInvestigation(env.DB, a.userId, a.projectId, a.inv.id);
+    expect(storedInv.status).toBe("EVIDENCE_READY");
+    expect(storedInv.finding.summary).toContain(
+      "Executed focused test passed (not repository-wide verification):",
+    );
+    expect(storedInv.finding.summary).not.toContain("failed");
   });
   it("accepts a flakiness report with valid runnerConfig and runnerSettingsFingerprint, and rejects missing configuration evidence", async () => {
     const a = await setup();
@@ -834,6 +846,62 @@ describe("investigation execution lifecycle", () => {
     });
     expect(JSON.parse(stored!.report_json).evidence.revision.environmentFingerprint).not.toBe(
       report.runnerConfig,
+    );
+    const storedInv = await getInvestigation(env.DB, a.userId, a.projectId, a.inv.id);
+    expect(storedInv.status).toBe("BLOCKED");
+    expect(storedInv.finding.summary).toContain(
+      "Blocked focused test attempt; the selected test did not run: Runner prerequisites unavailable",
+    );
+    expect(storedInv.finding.summary).not.toContain("Executed focused test");
+    expect(storedInv.finding.limitations).toContain(
+      "BLOCKED means execution did not complete; the requested test result or change verification is not established.",
+    );
+  });
+  it("labels a blocked aggregate as partially executed when an earlier check succeeded", async () => {
+    const a = await setup();
+    const launched = await startInvestigationExecution(env, a.userId, a.projectId, a.inv.id, {
+      testPath: "test/actual.test.ts",
+    });
+    const attempt = launched.attempts[0]!;
+    await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE repository_check_requests SET runner_id='local-fixture' WHERE id=?",
+      ).bind(attempt.requestId),
+      env.DB.prepare("UPDATE investigation_attempts SET status='QUEUED' WHERE request_id=?").bind(
+        attempt.requestId,
+      ),
+      env.DB.prepare("UPDATE investigations SET status='EXECUTING' WHERE id=?").bind(a.inv.id),
+    ]);
+    const report: InvestigationReport = {
+      requestId: attempt.requestId,
+      runId: "local-fixture",
+      commit: null,
+      status: "BLOCKED",
+      command: { directory: ".", script: "test", testPath: "test/actual.test.ts" },
+      counts: { passed: 1, failed: 0, skipped: 0 },
+      failures: [],
+      message: "1 passed, 0 failed across 2 test file(s). Runner prerequisites unavailable",
+      runnerConfig: "0".repeat(64),
+      durationMs: 10,
+      exitCode: null,
+      truncated: false,
+      nodeVersion: "v22",
+      checks: [
+        { testPath: "test/first.test.ts", status: "SUCCEEDED" },
+        { testPath: "test/actual.test.ts", status: "BLOCKED" },
+      ],
+    };
+    await recordInvestigationReport(env.DB, a.projectId, a.inv.id, report);
+    const storedInv = await getInvestigation(env.DB, a.userId, a.projectId, a.inv.id);
+    expect(storedInv.status).toBe("BLOCKED");
+    expect(storedInv.execution?.status).toBe("BLOCKED");
+    expect(storedInv.execution?.counts).toEqual({ passed: 1, failed: 0, skipped: 0 });
+    expect(storedInv.finding.summary).toContain(
+      "Blocked focused test attempt after partial execution; some selected checks ran, but the aggregate attempt did not complete: 1 passed, 0 failed across 2 test file(s).",
+    );
+    expect(storedInv.finding.summary).not.toContain("the selected test did not run");
+    expect(storedInv.finding.limitations).toContain(
+      "BLOCKED means execution did not complete; the requested test result or change verification is not established.",
     );
   });
   it("keeps cancellation terminal when a late executor result arrives", async () => {
