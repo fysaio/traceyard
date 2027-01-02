@@ -45,16 +45,27 @@ async function connected(env: Env, projectId: string) {
       "GitHub checks need the server's GitHub App configuration.",
     );
   const r = await env.DB.prepare(
-    "SELECT r.* FROM project_repositories r JOIN projects p ON p.id=r.project_id JOIN github_installations g ON g.id=r.installation_id JOIN identities i ON i.provider='github' AND i.provider_subject=g.account_id AND i.user_id=p.owner_user_id WHERE r.project_id=? AND g.suspended=0",
+    "SELECT r.*,u.display_name,u.login,i.provider_subject,i.provider_login FROM project_repositories r JOIN projects p ON p.id=r.project_id JOIN users u ON u.id=p.owner_user_id JOIN github_installations g ON g.id=r.installation_id JOIN identities i ON i.provider='github' AND i.provider_subject=g.account_id AND i.user_id=p.owner_user_id WHERE r.project_id=? AND g.suspended=0",
   )
     .bind(projectId)
-    .first<RepositoryRecord>();
+    .first<
+      RepositoryRecord & {
+        display_name: string | null;
+        login: string;
+        provider_subject: string;
+        provider_login: string;
+      }
+    >();
   if (!r?.repository_id || !r.installation_id || !r.default_branch)
     throw notFound("GitHub repository access is unavailable.");
   return r as RepositoryRecord & {
     repository_id: number;
     installation_id: number;
     default_branch: string;
+    display_name: string | null;
+    login: string;
+    provider_subject: string;
+    provider_login: string;
   };
 }
 async function optional<T>(p: Promise<T>): Promise<T | null> {
@@ -215,12 +226,18 @@ export async function prepareGitHubChecks(
           "CI_SETUP_CHANGED",
           "The setup branch contains an unexpected workflow change.",
         );
+      const ownerIdentity = {
+        name: repo.display_name || repo.provider_login || repo.login,
+        email: `${repo.provider_subject}+${repo.provider_login}@users.noreply.github.com`,
+      };
       const updated = await gh<{ commit: { sha: string } }>(`${path}/contents/${FILE}`, {
         method: "PUT",
         body: JSON.stringify({
           message: "Enable Traceyard checks",
           branch,
           content: encoded(workflow),
+          author: ownerIdentity,
+          committer: ownerIdentity,
           ...(file ? { sha: file.sha } : {}),
         }),
       });
