@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:workers";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { apiFetch, createSession, ORIGIN, readSuccess } from "./helpers";
 import { getOrCreateGitHubIdentity, createUserSession } from "../../worker/persistence/identity";
 import { getDefaultProjectId } from "../../worker/persistence/projects";
@@ -14,6 +17,8 @@ import {
 } from "../../shared/contracts/investigations";
 import type { InvestigationReport } from "../../shared/contracts/investigation-execution";
 import { DEFAULT_RUNNER_REF, runnerWorkflow } from "../../worker/repositories/runner-workflow";
+import { normalizePytestEvidence, preparePytest } from "../../packages/core/src/pytest.mjs";
+import { runnerSettingsFingerprint } from "../../packages/core/src/test-inputs.mjs";
 
 let configured: Env;
 beforeAll(async () => {
@@ -606,11 +611,17 @@ describe("explicit commit selection", () => {
     );
 
     const attempt = (await getInvestigation(env.DB, a.userId, a.projectId, inv.id)).attempts![0]!;
-    const plan = JSON.parse(
-      (await env.DB.prepare("SELECT plan_json FROM investigation_attempts WHERE id=?")
-        .bind(attempt.id)
-        .first<{ plan_json: string }>())!.plan_json,
-    ) as { runnerSettingsFingerprint: string };
+    const requestRow = await env.DB.prepare(
+      "SELECT snapshot_json FROM repository_check_requests WHERE id=?",
+    )
+      .bind(attempt.requestId)
+      .first<{ snapshot_json: string }>();
+    const manifest = JSON.parse(requestRow!.snapshot_json) as {
+      config: Record<string, unknown>;
+      investigation: { runnerSettingsFingerprint: string };
+    };
+    const settingsFingerprint = runnerSettingsFingerprint(manifest.config);
+    expect(settingsFingerprint).toBe(manifest.investigation.runnerSettingsFingerprint);
     await env.DB.prepare(
       "UPDATE repository_check_requests SET runner_id='authorized-runner' WHERE id=?",
     )
@@ -622,46 +633,105 @@ describe("explicit commit selection", () => {
       .bind(attempt.requestId)
       .run();
 
-    const mismatchedReport: InvestigationReport = {
-      requestId: attempt.requestId,
-      runId: "authorized-runner",
-      commit: commitSha,
-      status: "SUCCEEDED",
-      command: {
-        directory: ".",
-        script: "pytest",
-        testPath: "tests/test_checkout.py",
-        testCase: "TestCheckout::test_total[card]",
-      },
-      counts: { passed: 1, failed: 0, skipped: 0 },
-      failures: [],
-      message: "One test passed",
-      runnerConfig: plan.runnerSettingsFingerprint,
-      durationMs: 150,
-      exitCode: 0,
-      truncated: false,
-      nodeVersion: "v22",
-    };
+    const workspace = await mkdtemp(join(tmpdir(), "traceyard-pytest-int-"));
+    try {
+      await mkdir(join(workspace, "tests"), { recursive: true });
+      await writeFile(join(workspace, "requirements-test.txt"), "pytest==8.3.0\n");
+      await writeFile(join(workspace, "pytest.ini"), "[pytest]\ntestpaths = tests\n");
+      const testFile = join(workspace, "tests", "test_checkout.py");
+      await writeFile(
+        testFile,
+        "class TestCheckout:\n    def test_total(self, kind):\n        assert True\n",
+      );
+      const prepared = await preparePytest(
+        workspace,
+        testFile,
+        { packageDirectory: ".", path: "tests/test_checkout.py" },
+        { testCase: "TestCheckout::test_total[wallet]" },
+      );
+      expect("runnerConfig" in prepared && prepared.runnerConfig).toMatch(/^[a-f0-9]{64}$/);
+      if (!("runnerConfig" in prepared)) throw new Error(prepared.reason);
+      expect(prepared.runnerConfig).not.toBe(settingsFingerprint);
 
-    await expect(
-      recordInvestigationReport(env.DB, a.projectId, inv.id, mismatchedReport),
-    ).rejects.toMatchObject({
-      status: 409,
-      code: "INVESTIGATION_TEST_MISMATCH",
-    });
-    const correct = {
-      ...mismatchedReport,
-      command: { ...mismatchedReport.command, testCase: "TestCheckout::test_total[wallet]" },
-    };
-    await expect(
-      recordInvestigationReport(env.DB, a.projectId, inv.id, {
-        ...correct,
-        counts: { passed: 2, failed: 0, skipped: 0 },
-      }),
-    ).rejects.toMatchObject({ code: "INVESTIGATION_TEST_MISMATCH" });
-    await recordInvestigationReport(env.DB, a.projectId, inv.id, correct);
-    const stored = await getInvestigation(env.DB, a.userId, a.projectId, inv.id);
-    expect(stored.execution?.command.testCase).toBe("TestCheckout::test_total[wallet]");
+      const normalized = normalizePytestEvidence(
+        {
+          reason: null,
+          results: [{ name: "TestCheckout::test_total[wallet]", status: "passed" }],
+        },
+        0,
+        prepared.command,
+      );
+
+      const missingConfigReport: InvestigationReport = {
+        requestId: attempt.requestId,
+        runId: "authorized-runner",
+        commit: commitSha,
+        status: normalized.status as "SUCCEEDED",
+        command: prepared.command,
+        counts: normalized.counts,
+        failures: normalized.failures,
+        message: normalized.message,
+        runnerSettingsFingerprint: settingsFingerprint,
+        durationMs: 150,
+        exitCode: 0,
+        truncated: normalized.truncated,
+        nodeVersion: "v22",
+      };
+      await expect(
+        recordInvestigationReport(env.DB, a.projectId, inv.id, missingConfigReport),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: "INVESTIGATION_ENVIRONMENT_UNKNOWN",
+      });
+
+      const badSettingsReport: InvestigationReport = {
+        ...missingConfigReport,
+        runnerConfig: prepared.runnerConfig,
+        runnerSettingsFingerprint: "0".repeat(64),
+      };
+      await expect(
+        recordInvestigationReport(env.DB, a.projectId, inv.id, badSettingsReport),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: "INVESTIGATION_ENVIRONMENT_MISMATCH",
+      });
+
+      const mismatchedCaseReport: InvestigationReport = {
+        ...missingConfigReport,
+        command: { ...prepared.command, testCase: "TestCheckout::test_total[card]" },
+        runnerConfig: prepared.runnerConfig,
+      };
+      await expect(
+        recordInvestigationReport(env.DB, a.projectId, inv.id, mismatchedCaseReport),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: "INVESTIGATION_TEST_MISMATCH",
+      });
+
+      const correct: InvestigationReport = {
+        ...missingConfigReport,
+        runnerConfig: prepared.runnerConfig,
+      };
+      await expect(
+        recordInvestigationReport(env.DB, a.projectId, inv.id, {
+          ...correct,
+          counts: { passed: 2, failed: 0, skipped: 0 },
+        }),
+      ).rejects.toMatchObject({ code: "INVESTIGATION_TEST_MISMATCH" });
+      await recordInvestigationReport(env.DB, a.projectId, inv.id, correct);
+      const stored = await getInvestigation(env.DB, a.userId, a.projectId, inv.id);
+      expect(stored.execution?.command.testCase).toBe("TestCheckout::test_total[wallet]");
+      const storedAttempt = await env.DB.prepare(
+        "SELECT report_json FROM investigation_attempts WHERE request_id=?",
+      )
+        .bind(attempt.requestId)
+        .first<{ report_json: string }>();
+      const persisted = JSON.parse(storedAttempt!.report_json) as InvestigationReport;
+      expect(persisted.runnerConfig).toBe(prepared.runnerConfig);
+      expect(persisted.runnerSettingsFingerprint).toBe(settingsFingerprint);
+    } finally {
+      await rm(workspace, { recursive: true, force: true });
+    }
   });
 
   it("preserves replay compatibility without commit selection", async () => {

@@ -1,13 +1,42 @@
-import { lstat, realpath } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { canonicalJson } from "./contract-compatibility.mjs";
 import { sanitizeDiagnostic } from "./test-report.mjs";
 
 export const isPytestFile = (path) => /(?:^|\/)(?:test_[^/]+|[^/]+_test)\.py$/.test(path);
 const casePattern = /^[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*(?:\[[^\p{Cc}]{0,150}\])?$/u;
+const PYTEST_CONFIG_FILES = [
+  "pytest.toml",
+  ".pytest.toml",
+  "pytest.ini",
+  ".pytest.ini",
+  "pyproject.toml",
+  "setup.cfg",
+  "tox.ini",
+];
 
 export function validPytestCase(value) {
   return typeof value === "string" && value.length <= 240 && casePattern.test(value);
+}
+
+/**
+ * Compute a deterministic SHA-256 digest of the resolved Pytest execution
+ * configuration (package directory, requirements file, and Pytest config files).
+ */
+export function pytestRunnerConfigDigest({ packageDirectory, requirements, configs }) {
+  return createHash("sha256")
+    .update(
+      canonicalJson({
+        runner: "pytest",
+        script: "pytest",
+        packageDirectory,
+        requirements,
+        configs,
+      }),
+    )
+    .digest("hex");
 }
 
 export async function preparePytest(directory, file, test, plan) {
@@ -18,18 +47,45 @@ export async function preparePytest(directory, file, test, plan) {
     };
   if (plan.testCase !== undefined && !validPytestCase(plan.testCase))
     return { reason: "Provide a valid Pytest case selector, without the file path." };
+  const resolvedDirectory = await realpath(directory);
   for (const name of ["requirements-test.txt", "requirements.txt"]) {
     const path = join(directory, name);
     const stat = await lstat(path).catch(() => null);
     if (!stat) continue;
-    const inside = relative(directory, await realpath(path));
+    const inside = relative(resolvedDirectory, await realpath(path));
     if (!stat.isFile() || stat.size > 128000 || inside.startsWith("..") || isAbsolute(inside))
       return { reason: "Pytest requires a regular requirements file in its package." };
+    const requirementsHash = createHash("sha256")
+      .update(await readFile(path))
+      .digest("hex");
+    const configs = {};
+    for (const configName of PYTEST_CONFIG_FILES) {
+      const configPath = join(directory, configName);
+      const configStat = await lstat(configPath).catch(() => null);
+      if (!configStat) continue;
+      const insideConfig = relative(
+        resolvedDirectory,
+        await realpath(configPath).catch(() => ""),
+      );
+      if (!configStat.isFile()) configs[configName] = "non-regular";
+      else if (!insideConfig || insideConfig.startsWith("..") || isAbsolute(insideConfig))
+        configs[configName] = "outside-package";
+      else if (configStat.size > 512000) configs[configName] = "too-large";
+      else
+        configs[configName] = createHash("sha256")
+          .update(await readFile(configPath))
+          .digest("hex");
+    }
     return {
       directory,
       file,
       requirements: path,
       runner: "pytest",
+      runnerConfig: pytestRunnerConfigDigest({
+        packageDirectory: test.packageDirectory,
+        requirements: { name, hash: requirementsHash },
+        configs,
+      }),
       command: {
         directory: test.packageDirectory,
         script: "pytest",

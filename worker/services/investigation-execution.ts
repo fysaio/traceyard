@@ -413,7 +413,7 @@ export async function recordInvestigationReport(
   if (
     (plan.policyFingerprint || plan.inputFingerprint || plan.runnerSettingsFingerprint) &&
     report.status !== "BLOCKED" &&
-    !report.runnerConfig
+    (!report.runnerConfig || (plan.runnerSettingsFingerprint && !report.runnerSettingsFingerprint))
   )
     throw conflict(
       "INVESTIGATION_ENVIRONMENT_UNKNOWN",
@@ -422,7 +422,7 @@ export async function recordInvestigationReport(
   if (
     report.status !== "BLOCKED" &&
     plan.runnerSettingsFingerprint &&
-    report.runnerConfig !== plan.runnerSettingsFingerprint
+    report.runnerSettingsFingerprint !== plan.runnerSettingsFingerprint
   )
     throw conflict(
       "INVESTIGATION_ENVIRONMENT_MISMATCH",
@@ -579,6 +579,7 @@ async function buildEvidenceEnvelope(
   const policyFingerprint = plan.policyFingerprint ?? (await investigationPolicyFingerprint());
   const environmentFingerprint =
     plan.runnerSettingsFingerprint ??
+    report.runnerSettingsFingerprint ??
     report.runnerConfig ??
     (await sha256Hex(canonicalJson({ nodeVersion: report.nodeVersion })));
   const worktreeFingerprint = report.commit
@@ -591,7 +592,7 @@ async function buildEvidenceEnvelope(
       ? [`${report.coverage.omittedTests} related test file(s) were not executed.`]
       : []),
     ...(report.truncated ? ["Failure evidence was truncated; not all details are retained."] : []),
-    ...(!plan.runnerSettingsFingerprint && report.runnerConfig
+    ...(!plan.runnerSettingsFingerprint && (report.runnerSettingsFingerprint || report.runnerConfig)
       ? [
           "The runner-reported environment fingerprint is unverified because this legacy plan has no server snapshot.",
         ]

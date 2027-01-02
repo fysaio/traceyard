@@ -8,6 +8,7 @@ export function runnerConfigDigest(input: {
   pkg: { scripts?: Record<string, unknown>; jest?: unknown };
   script: string;
 }): Promise<string>;
+export function runnerSettingsFingerprint(config: unknown): string;
 export function runnerConfigChange(
   baseline: { runnerConfig?: string | null } | null | undefined,
   candidate: { runnerConfig?: string | null } | null | undefined,

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
+import { canonicalJson } from "./contract-compatibility.mjs";
 
 // Files whose edits can make a test pass without fixing the code: the tests
 // themselves, fixtures, snapshots, mocks, setup files and runner configuration.
@@ -76,6 +77,14 @@ export async function runnerConfigDigest({ root, directory, pkg, script }) {
   return createHash("sha256")
     .update(JSON.stringify({ script, command, jest: pkg.jest ?? null, configPath, config }))
     .digest("hex");
+}
+
+/**
+ * SHA-256 of canonical repository runner settings (`manifest.config`), matching
+ * the server's `investigationRunnerSettingsFingerprint` contract.
+ */
+export function runnerSettingsFingerprint(config) {
+  return createHash("sha256").update(canonicalJson(config)).digest("hex");
 }
 
 /**

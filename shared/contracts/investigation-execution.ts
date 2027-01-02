@@ -86,6 +86,11 @@ export const investigationReportSchema = z
       .string()
       .regex(/^[a-f0-9]{64}$/)
       .optional(),
+    /** SHA-256 of canonical repository runner settings (`manifest.config`) received by the runner. */
+    runnerSettingsFingerprint: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
     durationMs: z.number().int().min(0).max(600000),
     exitCode: z.number().int().nullable(),
     truncated: z.boolean(),
