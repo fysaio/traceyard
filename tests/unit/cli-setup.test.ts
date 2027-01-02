@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import { main } from "../../packages/cli/src/main.mjs";
-import { setupTraceyard, TRACEYARD_RULE } from "../../packages/cli/src/setup.mjs";
+import { setupTraceyard } from "../../packages/cli/src/setup.mjs";
 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync(
@@ -60,29 +60,45 @@ describe("traceyard setup", () => {
     };
   }
 
-  it("creates a fresh Claude Code global instruction and MCP entry idempotently without changing other settings", async () => {
+  async function repoFixture() {
+    const repo = await mkdtemp(join(tmpdir(), "traceyard-setup-repo-"));
+    roots.push(repo);
+    git(repo, "init", "-q");
+    return repo;
+  }
+
+  it("installs canonical project files in a fresh repository and preserves existing local MCP settings idempotently", async () => {
     const { home, env } = await homeFixture();
+    const repo = await repoFixture();
     const directory = join(home, ".claude");
     await mkdir(directory, { recursive: true });
     const config = join(home, ".claude.json");
     await writeFile(config, '{"mcpServers":{"local":{"command":"node"}}}\n');
 
-    const first = await setupTraceyard({ agent: "claude", env });
-    const file = join(directory, "CLAUDE.md");
-    const content = await readFile(file, "utf8");
+    const first = await setupTraceyard({ agent: "claude", repo, env });
     expect(first).toMatchObject({
       status: "LOCAL_READY",
       exitCode: 0,
-      repositoryFilesModified: false,
+      repositoryFilesModified: true,
     });
+    expect(first.projectIntegration?.status).toBe("INSTALLED");
     expect(first.results[0]).toMatchObject({
       agent: "claude",
       status: "INSTALLED",
-      path: file,
       mcpPath: config,
       mcpStatus: "INSTALLED",
+      instructionStatus: "PROJECT_INTEGRATION",
     });
-    expect(content).toContain(TRACEYARD_RULE);
+    expect(await readFile(join(repo, ".agents/skills/traceyard/SKILL.md"), "utf8")).toContain(
+      "name: traceyard",
+    );
+    expect(await readFile(join(repo, "AGENTS.md"), "utf8")).toContain(
+      "Traceyard engineering assurance",
+    );
+    expect(await readFile(join(repo, "CLAUDE.md"), "utf8")).toContain("@AGENTS.md");
+    await expect(readFile(join(directory, "CLAUDE.md"), "utf8")).rejects.toMatchObject({
+      code: "ENOENT",
+    });
     expect(JSON.parse(await readFile(config, "utf8"))).toEqual({
       mcpServers: {
         local: { command: "node" },
@@ -90,14 +106,16 @@ describe("traceyard setup", () => {
       },
     });
 
-    const second = await setupTraceyard({ agent: "claude", env });
+    const second = await setupTraceyard({ agent: "claude", repo, env });
+    expect(second.repositoryFilesModified).toBe(false);
+    expect(second.projectIntegration?.status).toBe("ALREADY_INSTALLED");
     expect(second.results[0]).toMatchObject({ status: "ALREADY_INSTALLED", changed: false });
-    expect(await readFile(file, "utf8")).toBe(content);
-    expect((await readdir(directory)).sort()).toEqual(["CLAUDE.md"]);
+    expect(await readdir(directory)).toEqual([]);
   }, 15_000);
 
-  it("honors CODEX_HOME, updates only the active non-empty override, and preserves the base file", async () => {
+  it("honors CODEX_HOME for local MCP registration without rewriting personal instruction files", async () => {
     const { home, env: baseEnv } = await homeFixture();
+    const repo = await repoFixture();
     const codexHome = join(home, "codex-profile");
     const env = { ...baseEnv, CODEX_HOME: codexHome };
     await mkdir(codexHome, { recursive: true });
@@ -106,87 +124,129 @@ describe("traceyard setup", () => {
     await writeFile(base, "Base personal guidance.\n");
     await writeFile(override, "Override personal guidance.\n");
 
-    const result = await setupTraceyard({ agent: "codex", env });
-    expect(result.results[0]).toMatchObject({ status: "INSTALLED", path: override });
+    const result = await setupTraceyard({ agent: "codex", repo, env });
+    expect(result.results[0]).toMatchObject({
+      status: "INSTALLED",
+      mcpPath: join(codexHome, "config.toml"),
+      instructionStatus: "PROJECT_INTEGRATION",
+    });
     expect(await readFile(base, "utf8")).toBe("Base personal guidance.\n");
-    expect(await readFile(override, "utf8")).toContain("Override personal guidance.\n\n");
-    expect(await readFile(override, "utf8")).toContain(TRACEYARD_RULE);
+    expect(await readFile(override, "utf8")).toBe("Override personal guidance.\n");
     expect(await readFile(join(codexHome, "config.toml"), "utf8")).toContain(
       "[mcp_servers.traceyard]",
     );
+    expect(await readFile(join(repo, ".agents/skills/traceyard/SKILL.md"), "utf8")).toContain(
+      "name: traceyard",
+    );
   });
 
-  it("creates Antigravity global guidance and MCP config under the documented Gemini home", async () => {
+  it("registers Antigravity local MCP config while project guidance stays in the repository", async () => {
     const { home, env } = await homeFixture();
-    const result = await setupTraceyard({ agent: "antigravity", env });
-    const file = join(home, ".gemini", "AGENTS.md");
-    expect(result.results[0]).toMatchObject({ status: "INSTALLED", path: file });
-    expect(await readFile(file, "utf8")).toContain(TRACEYARD_RULE);
+    const repo = await repoFixture();
+    const result = await setupTraceyard({ agent: "antigravity", repo, env });
+    expect(result.results[0]).toMatchObject({
+      status: "INSTALLED",
+      mcpPath: join(home, ".gemini", "config", "mcp_config.json"),
+    });
+    await expect(readFile(join(home, ".gemini", "AGENTS.md"), "utf8")).rejects.toMatchObject({
+      code: "ENOENT",
+    });
     expect(
       JSON.parse(await readFile(join(home, ".gemini", "config", "mcp_config.json"), "utf8")),
     ).toMatchObject({
       mcpServers: { traceyard: { command: "npx", args: ["-y", "traceyard", "mcp"] } },
     });
+    expect(await readFile(join(repo, "AGENTS.md"), "utf8")).toContain(
+      "Traceyard engineering assurance",
+    );
   });
 
-  it("configures Cursor MCP while preserving existing servers and keeping User Rules manual", async () => {
-    const { home, root, env } = await homeFixture();
+  it("configures Cursor MCP while preserving unrelated servers and repository files", async () => {
+    const { home, env } = await homeFixture();
+    const repo = await repoFixture();
     const cursorHome = join(home, ".cursor");
     const mcp = join(cursorHome, "mcp.json");
     await mkdir(cursorHome, { recursive: true });
     await writeFile(mcp, '{"mcpServers":{"existing":{"command":"keep"}}}\n');
-    await mkdir(join(root, "repository"), { recursive: true });
-    await writeFile(join(root, "repository", ".cursor-rules"), "repository guidance\n");
+    await writeFile(join(repo, ".cursor-rules"), "repository guidance\n");
 
-    const result = await setupTraceyard({ agent: "cursor", env });
+    const result = await setupTraceyard({ agent: "cursor", repo, env });
     expect(result).toMatchObject({
-      status: "MANUAL_REQUIRED",
-      exitCode: 2,
-      repositoryFilesModified: false,
+      status: "LOCAL_READY",
+      exitCode: 0,
+      repositoryFilesModified: true,
     });
     expect(result.results[0]).toMatchObject({
       agent: "cursor",
-      status: "MANUAL_REQUIRED",
+      status: "INSTALLED",
       mcpStatus: "INSTALLED",
       mcpPath: mcp,
+      instructionStatus: "PROJECT_INTEGRATION",
     });
-    expect(result.results[0]!.instruction).toBe(TRACEYARD_RULE);
     expect(JSON.parse(await readFile(mcp, "utf8"))).toEqual({
       mcpServers: {
         existing: { command: "keep" },
         traceyard: { command: "npx", args: ["-y", "traceyard", "mcp"] },
       },
     });
-    expect(await readFile(join(root, "repository", ".cursor-rules"), "utf8")).toBe(
-      "repository guidance\n",
-    );
+    expect(await readFile(join(repo, ".cursor-rules"), "utf8")).toBe("repository guidance\n");
 
-    const automatic = await setupTraceyard({ env });
-    expect(automatic).toMatchObject({ status: "MANUAL_REQUIRED", exitCode: 2, agents: ["cursor"] });
+    const automatic = await setupTraceyard({ repo, env, hostedAuth: "skip" });
+    expect(automatic).toMatchObject({ status: "LOCAL_READY", exitCode: 0, agents: ["cursor"] });
   });
 
-  it("routes setup before repository discovery and auto-selects the only existing agent home", async () => {
+  it("auto-selects detected agent homes and writes the project integration through the CLI", async () => {
     const { home, env } = await homeFixture();
+    const repo = await repoFixture();
     await mkdir(join(home, ".codex"), { recursive: true });
 
-    const { code, result } = await invoke(["setup"], env);
+    const { code, result } = await invoke(["setup", "--repo", repo], env);
     expect(code).toBe(0);
     expect(result).toMatchObject({
       command: "setup",
       status: "LOCAL_READY",
       agents: ["codex"],
-      repositoryFilesModified: false,
+      repositoryFilesModified: true,
     });
-    expect(await readFile(join(home, ".codex", "AGENTS.md"), "utf8")).toContain(TRACEYARD_RULE);
+    expect(await readFile(join(repo, ".agents/skills/traceyard/SKILL.md"), "utf8")).toContain(
+      "name: traceyard",
+    );
+    await expect(readFile(join(home, ".codex", "AGENTS.md"), "utf8")).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
+  it("migrates legacy global instruction blocks on setup while preserving user-authored content", async () => {
+    const { home, env } = await homeFixture();
+    const repo = await repoFixture();
+    const claudeHome = join(home, ".claude");
+    await mkdir(claudeHome, { recursive: true });
+    await writeFile(join(home, ".claude.json"), "{}\n");
+    const instructions = join(claudeHome, "CLAUDE.md");
+    await writeFile(
+      instructions,
+      "# Personal\n\n<!-- traceyard:setup:start -->\nOld Traceyard rule\n<!-- traceyard:setup:end -->\n\nKeep tail\n",
+    );
+
+    const result = await setupTraceyard({ agent: "claude", repo, env, hostedAuth: "skip" });
+    expect(result.legacyInstructions?.removed).toEqual([instructions]);
+    expect(await readFile(instructions, "utf8")).toBe("# Personal\n\nKeep tail\n");
+    expect(await readFile(join(repo, "AGENTS.md"), "utf8")).toContain(
+      "Traceyard engineering assurance",
+    );
   });
 
   it("sets up the pnpm workspace from #83 and reaches exact-commit verified-fix evidence", async () => {
     const { home, env } = await homeFixture();
     const setupHome = join(home, ".codex");
+    const setupRepo = await repoFixture();
     await mkdir(setupHome, { recursive: true });
-    const setup = await invoke(["setup"], env);
+    const setup = await invoke(["setup", "--repo", setupRepo], env);
     expect(setup.code).toBe(0);
     expect(setup.result).toMatchObject({ status: "LOCAL_READY", agents: ["codex"] });
+    expect(await readFile(join(setupRepo, "AGENTS.md"), "utf8")).toContain(
+      "Traceyard engineering assurance",
+    );
 
     const repository = join(home, "pnpm-fixture");
     const app = join(repository, "packages", "app");

@@ -44,11 +44,17 @@ it("offers one clear action when no repository is connected", () => {
   expect(html).toContain("Connect");
 });
 
-it("explains agent setup without exposing retired workflow recovery", () => {
+it("presents one repository setup flow and the generic remote MCP endpoint", () => {
   vi.stubGlobal("window", { location: { origin: "https://traceyard.test" } });
   const html = render(AgentsPage);
   vi.unstubAllGlobals();
   expect(html).toContain("https://traceyard.test/mcp");
-  expect(html).toContain("Connect an agent");
+  expect(html).toContain("npx -y traceyard setup --origin https://traceyard.test");
+  expect(html).toContain("Set up Traceyard in a repository");
+  expect(html).toContain(".agents/skills/traceyard/SKILL.md");
+  expect(html).toContain("Existing text is preserved");
+  expect(html).toContain("Remote MCP endpoint");
+  expect(html).not.toContain("Connect an agent");
+  expect(html).not.toContain("Antigravity");
   expect(html).not.toMatch(/recover/i);
 });

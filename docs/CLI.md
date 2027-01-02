@@ -15,35 +15,33 @@ traceyard guard                                 # rerun the test; exit 0 if stil
 traceyard receipt                               # Markdown you can paste into the PR
 ```
 
-Coding agents get the unified local and hosted tool surface through `traceyard mcp` (and `npx -y traceyard setup` configures it automatically); it does not expose CLI-only formatting commands such as `receipt`. See [Coding agents](#coding-agents-mcp).
+Coding agents discover Traceyard through the portable project integration installed by `npx -y traceyard setup` (`.agents/skills/traceyard/SKILL.md`, a managed `AGENTS.md` block, and a `CLAUDE.md` import compatibility shim). They get the unified local and hosted tool surface through `traceyard mcp`; it does not expose CLI-only formatting commands such as `receipt`. See [Coding agents](#coding-agents-mcp).
 
-Released use is `npx traceyard@0.1.1` (or `npx traceyard` when you intentionally want the current latest). From a checkout, after `npm ci` and with Node.js 22.12.0 or newer, use `node packages/cli/bin/traceyard.mjs` for development.
+Released use is `npx traceyard@0.2.0` (or `npx traceyard` when you intentionally want the current latest). From a checkout, after `npm ci` and with Node.js 22.12.0 or newer, use `node packages/cli/bin/traceyard.mjs` for development.
 
 ## One-command setup
 
-Run one command (or ask your coding agent to run it):
+Run one command from the repository root (or ask your coding agent to run it):
 
 ```bash
 npx -y traceyard setup
 ```
 
-`traceyard setup` orchestrates the complete local and hosted onboarding flow:
+`traceyard setup` installs one agent-agnostic project integration and then verifies local and hosted access:
 
-1. **Agent & repository discovery**: Automatically detects all installed supported coding agents (`claude`, `codex`, `antigravity`, `cursor`), inspects the local Git repository and GitHub remotes, and checks existing credentials.
-2. **Local MCP & instruction setup**: Automatically registers the unified `traceyard` MCP server (`npx -y traceyard mcp`) in each detected agent's configuration while preserving all existing servers and settings, and writes concise operational instructions to personal global instruction files (`~/.claude/CLAUDE.md`, `$CODEX_HOME/AGENTS.override.md` or `AGENTS.md`, `~/.gemini/AGENTS.md`).
-3. **Local verification**: Boots the local MCP server and verifies tool discovery immediately. Local tools work without an account or network access.
-4. **Hosted GitHub OAuth & repository authorization**: Unless `--local-only` is passed, initiates a PKCE (`S256`) OAuth flow with dynamic client registration against `https://traceyard.pilotsaviour229.workers.dev` (or `--origin <url>`), opens the browser (or prints the URL with `--no-browser`), and verifies project authorization for the current GitHub repository. If repository access is not yet approved, setup returns `LOCAL_READY` with the exact browser URL to approve the repository while keeping all local tools usable.
+1. **Project integration**: creates `.agents/skills/traceyard/SKILL.md` using the Agent Skills layout, adds a managed block to `AGENTS.md`, and adds a `CLAUDE.md` import shim when that file does not already import `AGENTS.md`. Existing user-authored content is preserved. This is the canonical integration, not a separate setup per agent.
+2. **Legacy cleanup and local MCP**: removes legacy Traceyard global instruction blocks left by earlier releases while preserving user content. For detected agent installations (`claude`, `codex`, `antigravity`, `cursor`), setup registers the unified local MCP facade (`npx -y traceyard mcp`) without copying project instructions into global agent files. `--agent <name|all>` is an optional compatibility override for local MCP registration.
+3. **Local verification**: boots the local MCP server and verifies tool discovery immediately. Local tools work without an account or network access.
+4. **Hosted GitHub OAuth and repository authorization**: unless `--local-only` is passed, initiates a PKCE (`S256`) OAuth flow with dynamic client registration against `https://traceyard.pilotsaviour229.workers.dev` (or `--origin <url>`), opens the browser (or prints the URL with `--no-browser`), and verifies repository authorization for the current GitHub repository. If repository access is not yet approved, setup returns `LOCAL_READY` with the browser URL to approve the repository while keeping all local tools usable.
 
-Setup is idempotent and never modifies repository files.
-
-If multiple agents are installed, `--agent auto` (the default) configures all detected integrations. Pass `--agent claude|codex|antigravity|cursor|all` (or comma-separated names) to override. For Cursor, `setup` configures `~/.cursor/mcp.json` automatically and prints the User Rules text for `Customize → Rules → User Rules` (Cursor does not document a file-backed User Rules writer).
+Setup is idempotent and works in a fresh Git repository. It returns `CONFLICT` (exit 2) and leaves files untouched if existing files at the skill path are not managed by Traceyard, managed markers are malformed, or managed content was modified outside setup. Stale content from a previous Traceyard version or origin is updated.
 
 ### `traceyard setup`, `doctor`, `auth`, and `uninstall`
 
-- `traceyard setup [--agent <name|auto|all>] [--local-only] [--no-browser] [--reauth] [--origin <url>] [--timeout <sec>]`: Configure agents, MCP, and hosted GitHub OAuth.
-- `traceyard doctor [--repo <dir>] [--origin <url>]`: Verify agent MCP configurations, instruction blocks, local MCP startup, repository remotes, and hosted authentication/project status without modifying files.
+- `traceyard setup [--repo <dir>] [--agent <name|auto|all>] [--local-only] [--no-browser] [--reauth] [--origin <url>] [--timeout <sec>]`: Install or refresh the canonical project integration, register local MCP for detected agents, migrate legacy global Traceyard blocks, and configure hosted GitHub OAuth.
+- `traceyard doctor [--repo <dir>] [--origin <url>]`: Verify the project integration (current/outdated/modified/conflicting), stale legacy global instruction blocks, local MCP configurations, local MCP startup, repository remotes, and hosted authentication/project status without modifying files.
 - `traceyard auth <status|login|logout> [--origin <url>]`: Inspect hosted authentication and repository authorization status, sign in, or revoke and delete stored credentials.
-- `traceyard uninstall [--agent <name|all>] [--keep-auth]` (alias `disconnect`): Cleanly remove only Traceyard's MCP server entries and managed instruction blocks while preserving all unrelated user configuration, and revoke stored hosted OAuth credentials unless `--keep-auth` is passed.
+- `traceyard uninstall [--repo <dir>] [--agent <name|all>] [--keep-auth] [--legacy-only]` (alias `disconnect`): Remove Traceyard-managed project files and local MCP entries while preserving user-authored content and unrelated settings, and revoke stored hosted OAuth credentials unless `--keep-auth` is passed. `--legacy-only` removes only legacy global instruction blocks and local MCP entries without touching project files or hosted credentials. If project files are modified or conflicting, uninstall leaves everything in place.
 
 Credentials are stored in the operating system's secure credential store when available (macOS Keychain via `security`, Linux Secret Service via `secret-tool`) with an atomic `0600` file fallback at `$XDG_CONFIG_HOME/traceyard/credentials.json` (`~/.config/traceyard/credentials.json`). Tokens are never printed to stdout/stderr or exposed to the coding agent.
 
@@ -238,7 +236,7 @@ Installed dependencies are cached per user, outside the repository: `~/.cache/tr
 
 ## Coding agents (MCP)
 
-`traceyard mcp` serves a unified local and hosted MCP surface over stdio to any MCP client. `npx -y traceyard setup` automatically configures your detected coding agents (`claude`, `codex`, `antigravity`, `cursor`) to run `npx -y traceyard mcp`.
+`traceyard mcp` serves a unified local and hosted MCP surface over stdio to any MCP client. `npx -y traceyard setup` installs the portable project integration (`.agents/skills/traceyard/SKILL.md`, a managed `AGENTS.md` block, and a `CLAUDE.md` import shim) and registers `npx -y traceyard mcp` for detected agent installations (`claude`, `codex`, `antigravity`, `cursor`). Project instructions are not copied into global agent files; global Traceyard blocks from older releases are migrated away.
 
 - **Local tools** (`discover`, `plan`, `run`, `reproduce`, `check`, `verify`, `guard`, `explain`, `inspect`) run on your machine with no account and produce `LOCAL_PROVISIONAL` evidence.
 - **Hosted tools** (`investigate`, `verify` with `investigationId`, `inspect` with `investigationId`/`section`, `assurance_context`, `query_system_graph`, `get_contracts`, `assess_change`, `get_assessment`, `propose_contract`, `request_validation`) route through the deterministic `route` capability router to `https://traceyard.pilotsaviour229.workers.dev/mcp` using GitHub OAuth credentials, producing `HOSTED_UNATTESTED` evidence. See [Connect a coding agent](MCP.md).
@@ -258,7 +256,7 @@ Installed dependencies are cached per user, outside the repository: `~/.cache/tr
 
 Each local tool takes an optional `repo` (absolute path). It defaults to the directory the server started in, or to `--repo`.
 
-For unsupported MCP clients (such as VS Code with GitHub Copilot in `.vscode/mcp.json`) or checkout development, register `npx -y traceyard mcp` (or `node /path/to/traceyard/packages/cli/bin/traceyard.mjs mcp` after `npm ci` with Node.js 22.12.0+):
+For clients that require a manual stdio MCP entry (such as `.vscode/mcp.json`) or checkout development, register `npx -y traceyard mcp` (or `node /path/to/traceyard/packages/cli/bin/traceyard.mjs mcp` after `npm ci` with Node.js 22.12.0+). The committed project files remain the instruction entry point:
 
 ```json
 {

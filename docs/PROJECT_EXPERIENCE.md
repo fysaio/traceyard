@@ -24,6 +24,10 @@ Source discovery can show candidate operations before application execution. Rea
 
 For a request-test setup, open **Test settings**, choose the repository-relative application directory, startup script, and port, then save a fixture for a discovered HTTP operation before running it. If an operation-specific fixture control is unavailable in the deployed instance, use the documented API/runner path rather than assuming an unshipped screen exists.
 
+## Agent integration
+
+From a repository root, `npx -y traceyard setup` installs the canonical project integration: `.agents/skills/traceyard/SKILL.md`, a managed block in `AGENTS.md`, and a `CLAUDE.md` import shim when needed. Existing project instructions are preserved, and rerunning setup is idempotent. The `/agents` page shows the same one-command setup, the hosted Streamable HTTP endpoint (`/mcp`) for clients that connect directly, and per-repository access grants that can be revoked. See [Connect a coding agent](MCP.md).
+
 ## Saved request execution
 
 A saved test includes an HTTP method, local path, optional JSON body, expected status, and an optional JSON field/value assertion. Response previews are off by default; known credentials are redacted and previews are bounded. Use test data, not production credentials.
@@ -40,4 +44,4 @@ Catalog APIs are bounded to up to 500 application traces and 100 source discover
 
 ## CLI status
 
-The released npm CLI is available as `npx traceyard@0.1.1`. From a source checkout, after `npm ci` and with Node.js 22.12.0 or newer, use `node packages/cli/bin/traceyard.mjs ...` as the development fallback. See [repository setup](REPOSITORY_SETUP.md) and the [CLI guide](CLI.md) for the complete local and hosted paths.
+The released npm CLI is available as `npx traceyard@0.2.0`. From a source checkout, after `npm ci` and with Node.js 22.12.0 or newer, use `node packages/cli/bin/traceyard.mjs ...` as the development fallback. See [repository setup](REPOSITORY_SETUP.md) and the [CLI guide](CLI.md) for the complete local and hosted paths.

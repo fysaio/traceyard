@@ -32,7 +32,7 @@ export default defineConfig(async () => {
               miniflare: {
                 bindings: {
                   // Explicit bindings also override operator process environment variables.
-                  APP_VERSION: "0.1.1",
+                  APP_VERSION: "0.2.0",
                   SOURCE_SCAN_FILE_LIMIT: "16",
                   SOURCE_SCAN_FILE_BYTES: "16000",
                   TEST_MODE: "true",

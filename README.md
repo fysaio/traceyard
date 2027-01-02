@@ -17,15 +17,25 @@ The hosted quickstart uses the [TraceYard hosted instance](https://traceyard.pil
 
 If the failure does not reproduce, **Check for flakiness** can run three fresh checkouts at each commit on GitHub Actions. Focused runs support Vitest, Jest, and [Pytest](docs/CI_TEST_EVIDENCE.md#rerun-a-pytest-failure). [Browser journey replay](docs/BROWSER_JOURNEYS.md) compares a user flow on two browser builds.
 
+## Connect a coding agent
+
+From a repository checkout, install the single portable project integration:
+
+```bash
+npx -y traceyard setup
+```
+
+Setup writes `.agents/skills/traceyard/SKILL.md`, a managed block in `AGENTS.md`, and a minimal `CLAUDE.md` import when needed. It preserves existing instructions, configures local MCP where supported, and starts hosted GitHub authorization. Commit those project files once so agents that load repository instructions find Traceyard from the checkout. Perplexity Cloud does not automatically load repository skills or instruction files into a cloud session: load or attach `.agents/skills/traceyard/SKILL.md` manually in Perplexity, or explicitly ask the agent to read `AGENTS.md` and `.agents/skills/traceyard/SKILL.md`. `traceyard setup` cannot install instructions into Perplexity Cloud. For direct hosted access there, connect `https://traceyard.pilotsaviour229.workers.dev/mcp` as a remote MCP connector. Other hosts that do not load repository instruction files have the same manual step. See [Connect a coding agent](docs/MCP.md) for local/hosted routing, trust boundaries, updating, and removal.
+
 ## Run it locally
 
 Released CLI usage is available without installing globally:
 
 ```bash
-npx traceyard@0.1.1 repro src/cart.test.ts --at <failing-sha>
-npx traceyard@0.1.1 check
-npx traceyard@0.1.1 verify
-npx traceyard@0.1.1 guard
+npx traceyard@0.2.0 repro src/cart.test.ts --at <failing-sha>
+npx traceyard@0.2.0 check
+npx traceyard@0.2.0 verify
+npx traceyard@0.2.0 guard
 ```
 
 The CLI runs tests locally and does not require a TraceYard account or server. Dependency installation, optional Git fetching, and the initial `npx` package bootstrap can use the network. From a source checkout, after `npm ci` and with Node.js 22.12.0 or newer, use `node packages/cli/bin/traceyard.mjs ...` instead. See the [CLI guide](docs/CLI.md) for commands, JSON output, MCP, and exit codes.

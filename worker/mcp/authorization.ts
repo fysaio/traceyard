@@ -39,7 +39,7 @@ const redirect = z
 export const clientRegistrationSchema = z
   .object({
     client_name: z.string().trim().min(1).max(100).default("Coding agent"),
-    redirect_uris: z.array(redirect).min(1).max(5),
+    redirect_uris: z.array(redirect).min(1).max(10),
     token_endpoint_auth_method: z.literal("none").default("none"),
     grant_types: z.array(z.enum(["authorization_code", "refresh_token"])).optional(),
     response_types: z.array(z.literal("code")).optional(),

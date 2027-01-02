@@ -454,6 +454,36 @@ describe("authenticated remote MCP", () => {
       ).status,
     ).toBe(401);
   });
+  it("accepts multi-callback public clients such as Perplexity's MCP client metadata", async () => {
+    const redirectUris = [
+      "https://www.perplexity.ai/rest/connections/oauth_callback",
+      "https://www.perplexity.com/rest/connections/oauth_callback",
+      "https://enterprise.perplexity.ai/rest/connections/oauth_callback",
+      "https://enterprise.perplexity.com/rest/connections/oauth_callback",
+      "https://staging.perplexity.ai/rest/connections/oauth_callback",
+      "https://staging.perplexity.com/rest/connections/oauth_callback",
+      "https://testing.perplexity.ai/rest/connections/oauth_callback",
+      "https://testing.perplexity.com/rest/connections/oauth_callback",
+    ];
+    const registration = await apiFetch("/oauth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_id: "https://www.perplexity.ai/.well-known/mcp-client.json",
+        client_name: "Perplexity",
+        redirect_uris: redirectUris,
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+      }),
+    });
+    expect(registration.status).toBe(201);
+    expect(await registration.json()).toMatchObject({
+      client_name: "Perplexity",
+      redirect_uris: redirectUris,
+      token_endpoint_auth_method: "none",
+    });
+  });
   it("publishes discovery metadata and rejects unregistered redirects and missing tokens", async () => {
     const metadata = await SELF.fetch(ORIGIN + "/.well-known/oauth-authorization-server");
     expect(
@@ -481,7 +511,13 @@ describe("authenticated remote MCP", () => {
     await env.DB.prepare(
       "INSERT INTO oauth_clients(id,name,redirects_json,ip_hash,created_at) VALUES (?,?,?,?,?)",
     )
-      .bind("cli_nav", "Nav Agent", JSON.stringify(["http://127.0.0.1/cb"]), "ip", "2026-01-01T00:00:00Z")
+      .bind(
+        "cli_nav",
+        "Nav Agent",
+        JSON.stringify(["http://127.0.0.1/cb"]),
+        "ip",
+        "2026-01-01T00:00:00Z",
+      )
       .run();
     const grantId = "grant_" + "a".repeat(32);
     await env.DB.prepare(
