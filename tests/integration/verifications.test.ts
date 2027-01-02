@@ -187,7 +187,8 @@ async function complete(
     failures: [],
     message: "One test passed",
     exitCode: 0,
-    runnerConfig: plan.runnerSettingsFingerprint,
+    runnerConfig: a.report.runnerConfig ?? "1".repeat(64),
+    runnerSettingsFingerprint: plan.runnerSettingsFingerprint,
     ...overrides,
   });
 }
@@ -280,7 +281,8 @@ describe("repair verification", () => {
       failures: [],
       message: "Retry passed",
       exitCode: 0,
-      runnerConfig: latestPlan.runnerSettingsFingerprint,
+      runnerConfig: a.report.runnerConfig,
+      runnerSettingsFingerprint: latestPlan.runnerSettingsFingerprint,
     });
     expect(await getVerification(configured, a.userId, a.projectId, v.id)).toMatchObject({
       verdict: "PASSED",
@@ -401,7 +403,7 @@ describe("repair verification", () => {
         github(["package.json", "lenient.js", "boot.js"]),
       );
     await expect(
-      complete(a, v.candidateId, { runnerConfig: "2".repeat(64) }),
+      complete(a, v.candidateId, { runnerSettingsFingerprint: "2".repeat(64) }),
     ).rejects.toMatchObject({ code: "INVESTIGATION_ENVIRONMENT_MISMATCH" });
   });
   it("requires matching server-snapshotted runner settings across attempts", async () => {
@@ -543,7 +545,7 @@ describe("repair verification", () => {
         github(["sum.ts", "package.json"]),
       );
     await expect(
-      complete(b, w.candidateId, { runnerConfig: "2".repeat(64) }),
+      complete(b, w.candidateId, { runnerSettingsFingerprint: "2".repeat(64) }),
     ).rejects.toMatchObject({ code: "INVESTIGATION_ENVIRONMENT_MISMATCH" });
   });
   it("keeps a passing result inconclusive when changed-file integrity is incomplete", async () => {

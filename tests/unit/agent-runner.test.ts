@@ -3,10 +3,13 @@ import { createServer } from "node:http";
 import { mkdtemp, writeFile, readFile, rm, mkdir, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { convertOtlp } from "../../worker/repositories/otlp";
 import { spanBatchSchema } from "../../shared/contracts/traces";
+import { investigationReportSchema } from "../../shared/contracts/investigation-execution";
+import { runnerSettingsFingerprint } from "../../packages/core/src/test-inputs.mjs";
+import { runFlakiness } from "../../agent/cli.mjs";
 
 it.each([
   ["SUCCEEDED", "local"],
@@ -204,13 +207,24 @@ it.each([
       expect(reports.find((r) => r.operations)?.operations?.[0]?.name).toBe("POST /interpret");
       expect(reports.at(-1)).toMatchObject({ phase: "complete", status: expectedStatus });
       if (focused) {
-        expect(
-          received.find((r) => r.path.endsWith(investigationId + "/report"))?.body,
-        ).toMatchObject({
+        const reportBody = received.find((r) => r.path.endsWith(investigationId + "/report"))
+          ?.body as Record<string, unknown>;
+        const expectedSettingsFingerprint = runnerSettingsFingerprint({
+          directory: ".",
+          startScript: "",
+          port: 3000,
+        });
+        expect(reportBody).toMatchObject({
           status: "SUCCEEDED",
           command: { directory: "apps/api", script: "test:unit", testPath: selectedTest },
           counts: { passed: 1, failed: 0, skipped: 0 },
+          runnerSettingsFingerprint: expectedSettingsFingerprint,
         });
+        expect(reportBody.runnerConfig).toMatch(/^[a-f0-9]{64}$/);
+        expect(reportBody.runnerConfig).not.toBe(expectedSettingsFingerprint);
+        expect(investigationReportSchema.parse(reportBody).runnerSettingsFingerprint).toBe(
+          expectedSettingsFingerprint,
+        );
       }
       if (expectedStatus === "FAILED") {
         expect(reports.find((r) => r.phase === "test" && r.status === "FAILED")?.message).toContain(
@@ -295,3 +309,124 @@ it.runIf(process.platform !== "win32")(
     }
   },
 );
+
+it("omits runnerConfig in runFlakiness when no attempt can prepare a test configuration", async () => {
+  const repo = await mkdtemp(join(tmpdir(), "traceyard-flake-missing-cfg-"));
+  const git = (...args: string[]) =>
+    execFileSync(
+      "git",
+      ["-c", "user.name=Traceyard", "-c", "user.email=t@traceyard.test", ...args],
+      { cwd: repo, encoding: "utf8" },
+    ).trim();
+  try {
+    git("init");
+    await writeFile(join(repo, "README.md"), "no package.json\n");
+    git("add", ".");
+    git("commit", "-m", "base");
+    const base = git("rev-parse", "HEAD");
+    await writeFile(join(repo, "README.md"), "still no package.json\n");
+    git("add", ".");
+    git("commit", "-m", "candidate");
+    const candidate = git("rev-parse", "HEAD");
+
+    const result = await runFlakiness(
+      repo,
+      {
+        commit: base,
+        flakeCandidate: candidate,
+        testPath: "tests/missing.test.ts",
+        question: "Check flakiness",
+        timeoutMs: 10000,
+      },
+      process.env,
+    );
+    expect(result.flakeRuns).toHaveLength(6);
+    expect(result.flakeRuns.every((r: { status: string }) => r.status === "BLOCKED")).toBe(true);
+    expect("runnerConfig" in result).toBe(false);
+  } finally {
+    await rm(repo, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+}, 60000);
+
+it("computes a deterministic runnerConfig in runFlakiness when Vitest configuration is prepared", async () => {
+  const repo = await mkdtemp(join(tmpdir(), "traceyard-flake-cfg-"));
+  const git = (...args: string[]) =>
+    execFileSync(
+      "git",
+      ["-c", "user.name=Traceyard", "-c", "user.email=t@traceyard.test", ...args],
+      { cwd: repo, encoding: "utf8" },
+    ).trim();
+  try {
+    git("init");
+    await writeFile(
+      join(repo, "package.json"),
+      JSON.stringify({ name: "flake-fixture", version: "1.0.0", scripts: { test: "vitest run" } }),
+    );
+    await writeFile(
+      join(repo, "package-lock.json"),
+      JSON.stringify({
+        name: "flake-fixture",
+        version: "1.0.0",
+        lockfileVersion: 3,
+        requires: true,
+        packages: { "": { name: "flake-fixture", version: "1.0.0" } },
+      }),
+    );
+    await mkdir(join(repo, "tests"), { recursive: true });
+    await writeFile(join(repo, "tests", "sample.test.ts"), "it('ok', () => {});\n");
+    git("add", ".");
+    git("commit", "-m", "base");
+    const base = git("rev-parse", "HEAD");
+
+    await writeFile(join(repo, "tests", "sample.test.ts"), "it('ok', () => { /* v2 */ });\n");
+    git("add", ".");
+    git("commit", "-m", "candidate");
+    const candidate = git("rev-parse", "HEAD");
+
+    const plan = {
+      commit: base,
+      flakeCandidate: candidate,
+      testPath: "tests/sample.test.ts",
+      question: "Check flakiness",
+      timeoutMs: 10000,
+    };
+    const first = await runFlakiness(repo, plan, process.env);
+    expect(first.runnerConfig).toMatch(/^[a-f0-9]{64}$/);
+    const { indexRepository } = await import("../../packages/core/src/repository-index.mjs");
+    const { prepareTargetedTest } = await import("../../packages/core/src/test-evidence.mjs");
+    const { createHash } = await import("node:crypto");
+    const { canonicalJson } = await import("../../shared/contracts/evidence");
+    const prepared = await prepareTargetedTest(repo, await indexRepository(repo), {
+      ...plan,
+      investigationId: "inv_flake_test",
+      requestId: "req_flake_test",
+    });
+    if (!("runnerConfig" in prepared) || !prepared.runnerConfig)
+      throw new Error("Expected prepared Vitest runnerConfig");
+    const expectedDigest = createHash("sha256")
+      .update(canonicalJson({ baseline: prepared.runnerConfig, candidate: prepared.runnerConfig }))
+      .digest("hex");
+    expect(first.runnerConfig).toBe(expectedDigest);
+
+    await writeFile(
+      join(repo, "package.json"),
+      JSON.stringify({
+        name: "flake-fixture",
+        version: "1.0.0",
+        scripts: { test: "vitest run --bail=1" },
+      }),
+    );
+    git("add", ".");
+    git("commit", "-m", "candidate-config-change");
+    const changedCandidate = git("rev-parse", "HEAD");
+    const changed = await runFlakiness(
+      repo,
+      { ...plan, flakeCandidate: changedCandidate },
+      process.env,
+    );
+    expect(changed.runnerConfig).toMatch(/^[a-f0-9]{64}$/);
+    expect(changed.runnerConfig).not.toBe(first.runnerConfig);
+  } finally {
+    await rm(repo, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+}, 120000);

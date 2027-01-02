@@ -16,6 +16,8 @@ import {
   runTargetedTest,
   sanitizeDiagnostic,
 } from "../packages/core/src/test-evidence.mjs";
+import { canonicalJson } from "../packages/core/src/contract-compatibility.mjs";
+import { runnerSettingsFingerprint } from "../packages/core/src/test-inputs.mjs";
 import { createHash } from "node:crypto";
 import { pytestEnvironment } from "../packages/core/src/pytest.mjs";
 import { replayVitest } from "./replay-runner.mjs";
@@ -173,6 +175,8 @@ export async function runFlakiness(root, plan, env, checkoutToken) {
     budget = 7 * 60000;
   const temporary = await mkdtemp(join(tmpdir(), "traceyard-flakiness-"));
   const flakeRuns = [];
+  /** @type {[string | null, string | null]} */
+  const sideConfigs = [null, null];
   const git = (args) => execFileSync("git", args, { cwd: root, stdio: "ignore", timeout: 15000 });
   try {
     for (const [side, commit] of [plan.commit, plan.flakeCandidate].entries()) {
@@ -192,6 +196,7 @@ export async function runFlakiness(root, plan, env, checkoutToken) {
           if (prepared.reason) throw Error(prepared.reason);
           if (prepared.runner !== "vitest")
             throw Error("The flakiness check requires Vitest at both commits.");
+          sideConfigs[side] ??= prepared.runnerConfig ?? null;
           const installRoot = await findInstallRoot(checkout, prepared.directory);
           if (!installRoot)
             throw Error("The test package or npm workspace needs a package-lock.json.");
@@ -233,6 +238,12 @@ export async function runFlakiness(root, plan, env, checkoutToken) {
     await rm(temporary, { recursive: true, force: true });
     git(["worktree", "prune"]);
   }
+  const runnerConfig =
+    sideConfigs[0] || sideConfigs[1]
+      ? createHash("sha256")
+          .update(canonicalJson({ baseline: sideConfigs[0], candidate: sideConfigs[1] }))
+          .digest("hex")
+      : undefined;
   return {
     status: "SUCCEEDED",
     command: { directory: ".", script: "", testPath: plan.testPath },
@@ -247,6 +258,7 @@ export async function runFlakiness(root, plan, env, checkoutToken) {
     exitCode: 0,
     truncated: false,
     nodeVersion: process.version,
+    ...(runnerConfig ? { runnerConfig } : {}),
     flakeRuns,
   };
 }
@@ -442,7 +454,13 @@ export async function main(args = process.argv.slice(2)) {
       const result = await runFlakiness(workspaceRoot, manifest.investigation, env, checkoutToken);
       await send(
         "investigations/" + encodeURIComponent(manifest.investigation.investigationId) + "/report",
-        { ...result, requestId: manifest.investigation.requestId, runId: id, commit: desired },
+        {
+          ...result,
+          requestId: manifest.investigation.requestId,
+          runId: id,
+          commit: desired,
+          runnerSettingsFingerprint: runnerSettingsFingerprint(manifest.config ?? {}),
+        },
       );
       await report("complete", "SUCCEEDED", "Flakiness attempts retained.");
       return;
@@ -738,6 +756,7 @@ export async function main(args = process.argv.slice(2)) {
         requestId: plan.requestId,
         runId: id,
         commit: sha,
+        runnerSettingsFingerprint: runnerSettingsFingerprint(manifest.config ?? {}),
       });
       await report(
         "test",
@@ -850,6 +869,7 @@ export async function main(args = process.argv.slice(2)) {
           exitCode: 1,
           truncated: false,
           nodeVersion: process.version,
+          runnerSettingsFingerprint: runnerSettingsFingerprint(manifest.config ?? {}),
         });
       } catch {
         console.warn(

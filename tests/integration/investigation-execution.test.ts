@@ -12,6 +12,7 @@ import {
 } from "../../worker/services/investigation-execution";
 import { investigationRequestSchema } from "../../shared/contracts/investigations";
 import type { InvestigationReport } from "../../shared/contracts/investigation-execution";
+import { runnerSettingsFingerprint } from "../../packages/core/src/test-inputs.mjs";
 import { saveRecording, getRecording } from "../../worker/services/recording-service";
 import { interactionSignature } from "../../agent/interaction-format.mjs";
 import type { RecordingManifest } from "../../shared/contracts/recordings";
@@ -522,6 +523,7 @@ describe("investigation execution lifecycle", () => {
         failures: [{ file: "test/actual.test.ts", name: "fails", message: "Expected failure" }],
         message: "One failed",
         runnerConfig: "1".repeat(64),
+        runnerSettingsFingerprint: "2".repeat(64),
         durationMs: 10,
         exitCode: 1,
         truncated: false,
@@ -599,13 +601,14 @@ describe("investigation execution lifecycle", () => {
       counts: { passed: 1, failed: 0, skipped: 0 },
       failures: [],
       message: "One passed",
-      runnerConfig: "0".repeat(64),
+      runnerConfig: "1".repeat(64),
+      runnerSettingsFingerprint: "0".repeat(64),
       durationMs: 10,
       exitCode: 0,
       truncated: false,
       nodeVersion: "v22",
     };
-    expect(report.runnerConfig).not.toBe(plan.runnerSettingsFingerprint);
+    expect(report.runnerSettingsFingerprint).not.toBe(plan.runnerSettingsFingerprint);
     await expect(
       recordInvestigationReport(env.DB, a.projectId, a.inv.id, report),
     ).rejects.toMatchObject({ code: "INVESTIGATION_ENVIRONMENT_MISMATCH" });
@@ -614,6 +617,173 @@ describe("investigation execution lifecycle", () => {
         .bind(attempt.requestId)
         .first(),
     ).toEqual({ report_json: null });
+  });
+  it("accepts a report whose runnerSettingsFingerprint is computed from manifest.config and preserves runnerConfig", async () => {
+    const a = await setup();
+    await env.DB.prepare(
+      "INSERT INTO repository_runner_configs(project_id,config_json,updated_at) VALUES(?,?,?) ON CONFLICT(project_id) DO UPDATE SET config_json=excluded.config_json,updated_at=excluded.updated_at",
+    )
+      .bind(
+        a.projectId,
+        JSON.stringify({ directory: "apps/api", startScript: "start", port: 4100 }),
+        new Date().toISOString(),
+      )
+      .run();
+    const launched = await startInvestigationExecution(env, a.userId, a.projectId, a.inv.id, {
+      testPath: "test/actual.test.ts",
+    });
+    const attempt = launched.attempts[0]!;
+    await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE repository_check_requests SET runner_id='local-fixture' WHERE id=?",
+      ).bind(attempt.requestId),
+      env.DB.prepare("UPDATE investigation_attempts SET status='QUEUED' WHERE request_id=?").bind(
+        attempt.requestId,
+      ),
+      env.DB.prepare("UPDATE investigations SET status='EXECUTING' WHERE id=?").bind(a.inv.id),
+    ]);
+    const requestRow = await env.DB.prepare(
+      "SELECT snapshot_json FROM repository_check_requests WHERE id=?",
+    )
+      .bind(attempt.requestId)
+      .first<{ snapshot_json: string }>();
+    const manifest = JSON.parse(requestRow!.snapshot_json) as {
+      config: Record<string, unknown>;
+      investigation: { runnerSettingsFingerprint: string };
+    };
+    const computedSettingsFingerprint = runnerSettingsFingerprint(manifest.config);
+    const testConfigDigest = "a".repeat(64);
+    expect(computedSettingsFingerprint).not.toBe(testConfigDigest);
+    await expect(
+      recordInvestigationReport(env.DB, a.projectId, a.inv.id, {
+        requestId: attempt.requestId,
+        runId: "local-fixture",
+        commit: null,
+        status: "SUCCEEDED",
+        command: { directory: "apps/api", script: "test", testPath: "test/actual.test.ts" },
+        counts: { passed: 1, failed: 0, skipped: 0 },
+        failures: [],
+        message: "One passed",
+        runnerConfig: testConfigDigest,
+        durationMs: 10,
+        exitCode: 0,
+        truncated: false,
+        nodeVersion: "v22",
+      }),
+    ).rejects.toMatchObject({ code: "INVESTIGATION_ENVIRONMENT_UNKNOWN" });
+    await recordInvestigationReport(env.DB, a.projectId, a.inv.id, {
+      requestId: attempt.requestId,
+      runId: "local-fixture",
+      commit: null,
+      status: "SUCCEEDED",
+      command: { directory: "apps/api", script: "test", testPath: "test/actual.test.ts" },
+      counts: { passed: 1, failed: 0, skipped: 0 },
+      failures: [],
+      message: "One passed",
+      runnerConfig: testConfigDigest,
+      runnerSettingsFingerprint: computedSettingsFingerprint,
+      durationMs: 10,
+      exitCode: 0,
+      truncated: false,
+      nodeVersion: "v22",
+    });
+    const stored = await env.DB.prepare(
+      "SELECT report_json FROM investigation_attempts WHERE request_id=?",
+    )
+      .bind(attempt.requestId)
+      .first<{ report_json: string }>();
+    const persisted = JSON.parse(stored!.report_json) as InvestigationReport;
+    expect(persisted.runnerConfig).toBe(testConfigDigest);
+    expect(persisted.runnerSettingsFingerprint).toBe(computedSettingsFingerprint);
+    expect(persisted.evidence).toMatchObject({
+      state: "COMPLETED",
+      claim: "FOCUSED_PASS",
+      revision: { environmentFingerprint: manifest.investigation.runnerSettingsFingerprint },
+    });
+  });
+  it("accepts a flakiness report with valid runnerConfig and runnerSettingsFingerprint, and rejects missing configuration evidence", async () => {
+    const a = await setup();
+    const baselineCommit = "a".repeat(40);
+    const candidateCommit = "b".repeat(40);
+    const invRow = await env.DB.prepare("SELECT snapshot_json FROM investigations WHERE id=?")
+      .bind(a.inv.id)
+      .first<{ snapshot_json: string }>();
+    const snapshot = JSON.parse(invRow!.snapshot_json) as Record<string, unknown>;
+    await env.DB.prepare("UPDATE investigations SET snapshot_json=? WHERE id=?")
+      .bind(JSON.stringify({ ...snapshot, commit: baselineCommit }), a.inv.id)
+      .run();
+    const launched = await startInvestigationExecution(env, a.userId, a.projectId, a.inv.id, {
+      flakeCandidate: candidateCommit,
+      testPath: "test/actual.test.ts",
+    });
+    const attempt = launched.attempts[0]!;
+    await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE repository_check_requests SET runner_id='local-fixture' WHERE id=?",
+      ).bind(attempt.requestId),
+      env.DB.prepare("UPDATE investigation_attempts SET status='QUEUED' WHERE request_id=?").bind(
+        attempt.requestId,
+      ),
+      env.DB.prepare("UPDATE investigations SET status='EXECUTING' WHERE id=?").bind(a.inv.id),
+    ]);
+    const requestRow = await env.DB.prepare(
+      "SELECT snapshot_json FROM repository_check_requests WHERE id=?",
+    )
+      .bind(attempt.requestId)
+      .first<{ snapshot_json: string }>();
+    const manifest = JSON.parse(requestRow!.snapshot_json) as {
+      config: Record<string, unknown>;
+      investigation: { runnerSettingsFingerprint: string };
+    };
+    const settingsFingerprint = runnerSettingsFingerprint(manifest.config);
+    expect(settingsFingerprint).toBe(manifest.investigation.runnerSettingsFingerprint);
+
+    const flakeRuns = [
+      { commit: baselineCommit, attempt: 1, status: "FAILED" as const, message: "failed", durationMs: 10 },
+      { commit: baselineCommit, attempt: 2, status: "FAILED" as const, message: "failed", durationMs: 10 },
+      { commit: baselineCommit, attempt: 3, status: "FAILED" as const, message: "failed", durationMs: 10 },
+      { commit: candidateCommit, attempt: 1, status: "SUCCEEDED" as const, message: "passed", durationMs: 10 },
+      { commit: candidateCommit, attempt: 2, status: "SUCCEEDED" as const, message: "passed", durationMs: 10 },
+      { commit: candidateCommit, attempt: 3, status: "SUCCEEDED" as const, message: "passed", durationMs: 10 },
+    ];
+    const baseReport: InvestigationReport = {
+      requestId: attempt.requestId,
+      runId: "local-fixture",
+      commit: baselineCommit,
+      status: "SUCCEEDED",
+      command: { directory: ".", script: "", testPath: "test/actual.test.ts" },
+      counts: { passed: 3, failed: 3, skipped: 0 },
+      failures: [],
+      message: "Flakiness check finished.",
+      runnerSettingsFingerprint: settingsFingerprint,
+      durationMs: 60,
+      exitCode: 0,
+      truncated: false,
+      nodeVersion: "v22",
+      flakeRuns,
+    };
+
+    await expect(
+      recordInvestigationReport(env.DB, a.projectId, a.inv.id, baseReport),
+    ).rejects.toMatchObject({ code: "INVESTIGATION_ENVIRONMENT_UNKNOWN" });
+
+    const flakeConfigDigest = "c".repeat(64);
+    expect(flakeConfigDigest).not.toBe(settingsFingerprint);
+    await recordInvestigationReport(env.DB, a.projectId, a.inv.id, {
+      ...baseReport,
+      runnerConfig: flakeConfigDigest,
+    });
+    const stored = await getInvestigation(env.DB, a.userId, a.projectId, a.inv.id);
+    expect(stored.status).toBe("EVIDENCE_READY");
+    expect(stored.execution?.flakeRuns).toHaveLength(6);
+    const storedAttempt = await env.DB.prepare(
+      "SELECT report_json FROM investigation_attempts WHERE request_id=?",
+    )
+      .bind(attempt.requestId)
+      .first<{ report_json: string }>();
+    const persisted = JSON.parse(storedAttempt!.report_json) as InvestigationReport;
+    expect(persisted.runnerConfig).toBe(flakeConfigDigest);
+    expect(persisted.runnerSettingsFingerprint).toBe(settingsFingerprint);
   });
   it("uses the server environment fingerprint for a blocked report", async () => {
     const a = await setup();

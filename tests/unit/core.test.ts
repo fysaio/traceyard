@@ -15,6 +15,8 @@ import {
   indexRepository,
   scriptCommand,
 } from "../../packages/core/src/index.mjs";
+import { preparePytest } from "../../packages/core/src/pytest.mjs";
+import { runnerSettingsFingerprint } from "../../packages/core/src/test-inputs.mjs";
 
 const bin = (name: string) => (process.platform === "win32" ? name + ".cmd" : name);
 
@@ -103,6 +105,64 @@ describe("runner adapters", () => {
     expect(adapterForScript("jest")!.args({ testArgument: "a", output: "o", plan: {} })).toContain(
       "--runTestsByPath",
     );
+  });
+
+  it("computes a deterministic runnerConfig digest for Pytest from resolved execution config", async () => {
+    const dirA = await temporary("traceyard-pytest-a-");
+    const dirB = await temporary("traceyard-pytest-b-");
+    try {
+      for (const dir of [dirA, dirB]) {
+        await mkdir(join(dir, "tests"), { recursive: true });
+        await writeFile(join(dir, "requirements-test.txt"), "pytest==8.3.0\n");
+        await writeFile(join(dir, "pytest.ini"), "[pytest]\ntestpaths = tests\n");
+        await writeFile(join(dir, "tests", "test_app.py"), "def test_ok():\n    assert True\n");
+      }
+      const prepA = await preparePytest(
+        dirA,
+        join(dirA, "tests", "test_app.py"),
+        { packageDirectory: ".", path: "tests/test_app.py" },
+        {},
+      );
+      const prepB = await preparePytest(
+        dirB,
+        join(dirB, "tests", "test_app.py"),
+        { packageDirectory: ".", path: "tests/test_app.py" },
+        {},
+      );
+      if (!("runnerConfig" in prepA)) throw new Error(prepA.reason);
+      if (!("runnerConfig" in prepB)) throw new Error(prepB.reason);
+      expect(prepA.runnerConfig).toMatch(/^[a-f0-9]{64}$/);
+      expect(prepA.runnerConfig).toBe(prepB.runnerConfig);
+      expect(prepA.runnerConfig).not.toBe(
+        runnerSettingsFingerprint({ directory: ".", startScript: "", port: 3000 }),
+      );
+
+      // Changing requirements-test.txt changes the digest.
+      await writeFile(join(dirB, "requirements-test.txt"), "pytest==8.4.0\n");
+      const prepReqChanged = await preparePytest(
+        dirB,
+        join(dirB, "tests", "test_app.py"),
+        { packageDirectory: ".", path: "tests/test_app.py" },
+        {},
+      );
+      if (!("runnerConfig" in prepReqChanged)) throw new Error(prepReqChanged.reason);
+      expect(prepReqChanged.runnerConfig).not.toBe(prepA.runnerConfig);
+
+      // Restoring requirements-test.txt and changing pytest.ini changes the digest.
+      await writeFile(join(dirB, "requirements-test.txt"), "pytest==8.3.0\n");
+      await writeFile(join(dirB, "pytest.ini"), "[pytest]\npythonpath = src\n");
+      const prepIniChanged = await preparePytest(
+        dirB,
+        join(dirB, "tests", "test_app.py"),
+        { packageDirectory: ".", path: "tests/test_app.py" },
+        {},
+      );
+      if (!("runnerConfig" in prepIniChanged)) throw new Error(prepIniChanged.reason);
+      expect(prepIniChanged.runnerConfig).not.toBe(prepA.runnerConfig);
+    } finally {
+      await rm(dirA, { recursive: true, force: true });
+      await rm(dirB, { recursive: true, force: true });
+    }
   });
 });
 
