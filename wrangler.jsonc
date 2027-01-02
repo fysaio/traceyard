@@ -30,7 +30,7 @@
     "crons": ["*/5 * * * *"],
   },
   "vars": {
-    "APP_VERSION": "0.1.1",
+    "APP_VERSION": "0.2.0",
     "SOURCE_SCAN_FILE_LIMIT": "16",
     "SOURCE_SCAN_FILE_BYTES": "16000",
   },

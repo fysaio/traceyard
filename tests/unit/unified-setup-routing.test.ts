@@ -25,7 +25,6 @@ import {
   detectAgents,
   diagnoseSetup,
   setupTraceyard,
-  TRACEYARD_RULE,
   uninstallTraceyard,
 } from "../../packages/cli/src/setup.mjs";
 
@@ -59,7 +58,11 @@ describe("unified setup, auth, and execution routing", () => {
   }
 
   it("detects single and multiple agents and configures all detected integrations idempotently", async () => {
-    const { home, env } = await makeFixture();
+    const { root, home, env } = await makeFixture();
+    const repo = join(root, "repo");
+    await mkdir(repo, { recursive: true });
+    await writeFile(join(repo, "AGENTS.md"), "# User instructions\n\nKeep this line.\n");
+    git(repo, "init", "-q");
     expect(await detectAgents(env)).toEqual([]);
 
     await mkdir(join(home, ".claude"), { recursive: true });
@@ -80,7 +83,7 @@ describe("unified setup, auth, and execution routing", () => {
 
     const first = await setupTraceyard({
       agent: "auto",
-      repo: home,
+      repo,
       hostedAuth: "skip",
       env,
     });
@@ -88,7 +91,8 @@ describe("unified setup, auth, and execution routing", () => {
     expect(first.exitCode).toBe(0);
     expect(first.agents).toEqual(["claude", "codex", "antigravity"]);
     expect(first.local?.verified).toBe(true);
-    expect(first.repositoryFilesModified).toBe(false);
+    expect(first.repositoryFilesModified).toBe(true);
+    expect(first.projectIntegration?.status).toBe("INSTALLED");
 
     // Claude MCP & instructions preserved existing keys
     const claudeJson = JSON.parse(await readFile(join(home, ".claude.json"), "utf8"));
@@ -98,7 +102,16 @@ describe("unified setup, auth, and execution routing", () => {
       command: "npx",
       args: ["-y", "traceyard", "mcp"],
     });
-    expect(await readFile(join(home, ".claude", "CLAUDE.md"), "utf8")).toContain(TRACEYARD_RULE);
+    expect(await readFile(join(repo, ".agents/skills/traceyard/SKILL.md"), "utf8")).toContain(
+      "name: traceyard",
+    );
+    expect(await readFile(join(repo, "AGENTS.md"), "utf8")).toContain("Keep this line.");
+    expect(await readFile(join(repo, "AGENTS.md"), "utf8")).toContain(
+      "Traceyard engineering assurance",
+    );
+    await expect(readFile(join(home, ".claude", "CLAUDE.md"), "utf8")).rejects.toMatchObject({
+      code: "ENOENT",
+    });
 
     // Codex TOML preserved comments and other servers
     const codexToml = await readFile(join(home, ".codex", "config.toml"), "utf8");
@@ -116,17 +129,26 @@ describe("unified setup, auth, and execution routing", () => {
     });
 
     // Idempotent second run
-    const second = await setupTraceyard({ agent: "auto", repo: home, hostedAuth: "skip", env });
+    const second = await setupTraceyard({ agent: "auto", repo, hostedAuth: "skip", env });
     expect(second.results.every((r) => r.changed === false)).toBe(true);
+    expect(second.projectIntegration?.status).toBe("ALREADY_INSTALLED");
 
     // Doctor reports healthy
-    const doc = await diagnoseSetup({ repo: home, env });
+    const doc = await diagnoseSetup({ repo, env });
     expect(doc.status).toBe("HEALTHY");
     expect(doc.exitCode).toBe(0);
 
     // Uninstall removes only Traceyard entries and preserves unrelated settings
-    const removed = await uninstallTraceyard({ env, revokeHosted: false });
+    const removed = await uninstallTraceyard({ env, revokeHosted: false, repo });
     expect(removed.status).toBe("DISCONNECTED");
+    expect(await readFile(join(repo, "AGENTS.md"), "utf8")).toBe(
+      "# User instructions\n\nKeep this line.\n",
+    );
+    await expect(
+      readFile(join(repo, ".agents/skills/traceyard/SKILL.md"), "utf8"),
+    ).rejects.toMatchObject({
+      code: "ENOENT",
+    });
     const claudeAfter = JSON.parse(await readFile(join(home, ".claude.json"), "utf8"));
     expect(claudeAfter.mcpServers.existing).toEqual({ command: "echo" });
     expect(claudeAfter.mcpServers.traceyard).toBeUndefined();
@@ -136,11 +158,14 @@ describe("unified setup, auth, and execution routing", () => {
   }, 15_000);
 
   it("refuses to overwrite malformed existing MCP JSON config", async () => {
-    const { home, env } = await makeFixture();
+    const { root, home, env } = await makeFixture();
+    const repo = join(root, "malformed-repo");
+    await mkdir(repo, { recursive: true });
+    git(repo, "init", "-q");
     await mkdir(join(home, ".claude"), { recursive: true });
     await writeFile(join(home, ".claude.json"), "{ invalid json !!!");
 
-    const res = await setupTraceyard({ agent: "claude", hostedAuth: "skip", env });
+    const res = await setupTraceyard({ agent: "claude", repo, hostedAuth: "skip", env });
     expect(res.status).toBe("ERROR");
     expect(res.exitCode).toBe(1);
     expect(res.results[0]!.error).toMatch(/not valid JSON/);
@@ -654,6 +679,7 @@ describe("unified setup, auth, and execution routing", () => {
     // 4. Uninstall revokes hosted token and removes config
     const off = await uninstallTraceyard({
       origin: hostedOrigin,
+      repo,
       env,
       store,
       fetcher: hostedFetch,

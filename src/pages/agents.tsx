@@ -20,12 +20,6 @@ interface Grant {
   revoked_at: string | null;
 }
 
-const CLIENTS = [
-  ["chatgpt", "ChatGPT"],
-  ["antigravity", "Antigravity"],
-  ["other", "Other client"],
-] as const;
-
 const SCOPES: Record<string, string> = {
   "investigations:read": "Read evidence",
   "investigations:run": "Run tests",
@@ -34,11 +28,13 @@ const SCOPES: Record<string, string> = {
 export function AgentsPage() {
   const { projectId, projects } = useWorkspace(),
     cache = useQueryClient();
-  const [client, setClient] = useState<(typeof CLIENTS)[number][0]>("chatgpt"),
-    [revokeTarget, setRevokeTarget] = useState<Grant | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState<Grant | null>(null);
   const project = projects.find((p) => p.id === projectId),
-    endpoint = window.location.origin + "/mcp";
-  const antigravitySetup = `Add a remote MCP server named traceyard to my Antigravity global MCP configuration. Use serverUrl ${endpoint}. Preserve every existing server and setting. The configuration is at ~/.gemini/config/mcp_config.json (under USERPROFILE on Windows). Save the configuration, then tell me how to reload the server and click Authenticate in Customizations > Installed > MCP Servers. Traceyard connects the account first. When I need a repository, show the Traceyard link where I can allow access to that project. Let me complete browser consent and any authorization-code entry myself.`;
+    origin = window.location.origin,
+    endpoint = origin + "/mcp",
+    setupCommand = `npx -y traceyard setup --origin ${origin}`,
+    uninstallCommand = "npx -y traceyard uninstall",
+    doctorCommand = "npx -y traceyard doctor";
   const grants = useQuery({
     queryKey: ["agent-connections", projectId],
     queryFn: () => integrationRequest<{ items: Grant[] }>(projectId, "agent-connections"),
@@ -64,81 +60,71 @@ export function AgentsPage() {
     <div className="page">
       <PageHeader
         title="Agents & MCP"
-        description="Connect a coding agent to reproduce failures, inspect retained evidence, and verify a fix for the selected repository."
+        description="Connect your repository to Traceyard once, then use it from the coding agent you already work in."
       />
       <div className="stack-xl">
         <section className="card stack">
           <div className="section-head">
-            <h2>Connect an agent</h2>
+            <h2>Set up Traceyard in a repository</h2>
             <a className="text-link" href="#agent-access">
               Review access
             </a>
           </div>
-          <p className="muted">
-            This connection starts at Traceyard, then you explicitly allow it to use the selected
-            repository. Access is never broadened to your other repositories automatically.
+          <p>
+            Run one command from the repository root. It installs the Traceyard project integration
+            and configures this account without replacing your existing instructions.
           </p>
-          <div className="segmented" role="group" aria-label="Coding agent">
-            {CLIENTS.map(([value, label]) => (
-              <button
-                type="button"
-                key={value}
-                aria-pressed={client === value}
-                onClick={() => setClient(value)}
-              >
-                {label}
-              </button>
-            ))}
+          <div className="inline-field">
+            <code className="endpoint">{setupCommand}</code>
+            <CopyButton value={setupCommand} label="Copy command" />
           </div>
+          <ol className="steps">
+            <li>
+              Run the command in the repository root. Traceyard creates{" "}
+              <code>.agents/skills/traceyard/SKILL.md</code>, adds a managed block to{" "}
+              <code>AGENTS.md</code>, and adds a small <code>CLAUDE.md</code> import when that file
+              does not already import <code>AGENTS.md</code>. Existing text is preserved.
+            </li>
+            <li>
+              Commit those project files and open the repository in your coding agent. The committed
+              instructions work across agents, so there is no separate agent profile to maintain.
+            </li>
+            <li>
+              Complete GitHub authorization when prompted, then allow this repository. Traceyard
+              uses local tools for your checkout and hosted tools for authorized, pushed revisions.
+              It never uploads uncommitted source.
+            </li>
+          </ol>
+          <div className="notice" role="status">
+            <strong>What setup changes</strong>
+            <p>
+              Project files belong in the repository. Local MCP entries are added only for detected
+              agent installations, and hosted access is authorized per repository. Re-running setup
+              is safe and updates the managed files without touching user-authored content.
+            </p>
+            <p className="muted">
+              Check installation health with <code>{doctorCommand}</code>. Remove Traceyard with{" "}
+              <code>{uninstallCommand}</code>; user-authored content is preserved in both cases.
+            </p>
+          </div>
+        </section>
+
+        <section className="card stack">
+          <h2>Remote MCP endpoint</h2>
+          <p>
+            Most repositories only need the setup command above. If your client connects to remote
+            MCP servers directly, add this endpoint as <strong>Traceyard</strong>.
+          </p>
           <div className="inline-field">
             <code className="endpoint">{endpoint}</code>
             <CopyButton value={endpoint} label="Copy URL" />
           </div>
-          {client === "chatgpt" ? (
-            <ol className="steps">
-              <li>
-                In ChatGPT, open the area for connecting a remote MCP server.
-              </li>
-              <li>
-                Name it <strong>Traceyard</strong>, paste the URL and choose <strong>OAuth</strong>.
-              </li>
-              <li>
-                Finish signing in. Select <strong>@Traceyard</strong> and ask it to look at your
-                repository. It sends a link when it needs access to a project.
-              </li>
-            </ol>
-          ) : client === "antigravity" ? (
-            <>
-              <ol className="steps">
-                <li>Copy the setup request below and paste it into Antigravity.</li>
-                <li>
-                  Open <strong>Customizations → Installed → MCP Servers</strong> and choose{" "}
-                  <strong>Authenticate</strong> for Traceyard.
-                </li>
-                <li>Finish signing in. If asked, paste the callback code into Antigravity.</li>
-              </ol>
-              <div>
-                <CopyButton value={antigravitySetup} label="Copy setup request" />
-              </div>
-            </>
-          ) : (
-            <ol className="steps">
-              <li>Add a remote HTTP MCP server with the URL above.</li>
-              <li>Choose OAuth and finish signing in. Allow a project when asked.</li>
-              <li>
-                Ask your agent to call <code>inspect</code> with <code>section: capabilities</code>{" "}
-                first.
-              </li>
-            </ol>
-          )}
-          <div className="notice" role="status">
-            <strong>What happens next</strong>
-            <p>
-              OAuth signs the client in first. Traceyard then asks for access to this repository,
-              not your whole account. You can review or revoke that access below.
-            </p>
-            <p className="muted">No API key is needed. Your client must support remote MCP with OAuth.</p>
-          </div>
+          <p className="muted">
+            The hosted endpoint uses Streamable HTTP with OAuth and needs no API key. Add it as a
+            remote MCP server, choose OAuth when asked, finish signing in, and allow this repository
+            when prompted. Hosted execution applies only to authorized, pushed revisions; local work
+            remains local.
+          </p>
         </section>
 
         {project && (
@@ -192,7 +178,8 @@ export function AgentsPage() {
               </div>
             ) : (
               <p className="muted">
-                No agent has access yet. Connect one above, then allow this repository when it asks.
+                No agent has access yet. Run setup or connect a remote client, then allow this
+                repository when asked.
               </p>
             )}
           </section>

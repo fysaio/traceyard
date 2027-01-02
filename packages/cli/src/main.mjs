@@ -35,12 +35,7 @@ import {
   verifyVerdict,
 } from "./verdicts.mjs";
 import { VERSION } from "./version.mjs";
-import {
-  diagnoseSetup,
-  formatSetupResult,
-  setupTraceyard,
-  uninstallTraceyard,
-} from "./setup.mjs";
+import { diagnoseSetup, formatSetupResult, setupTraceyard, uninstallTraceyard } from "./setup.mjs";
 import { discoverRepository } from "../../core/src/capabilities.mjs";
 import {
   appendWorkflowExecution,
@@ -54,9 +49,9 @@ import {
 const HELP = `traceyard ${VERSION}: unified local and hosted verification for coding agents.
 
 Usage:
-  traceyard setup [--agent <name|auto|all>] [--local-only]     Configure agents, MCP, and hosted GitHub auth
-  traceyard doctor [--repo <dir>]                              Verify local & hosted integrations and diagnostics
-  traceyard uninstall [--agent <name|all>] [--keep-auth]       Remove Traceyard MCP/rules and revoke credentials
+  traceyard setup [--local-only]                              Install the project integration, local MCP, and hosted auth
+  traceyard doctor [--repo <dir>]                              Verify project integration, local MCP & hosted diagnostics
+  traceyard uninstall [--legacy-only] [--keep-auth]            Remove Traceyard integration and revoke credentials
   traceyard auth <status|login|logout>                         Manage hosted GitHub OAuth credentials
   traceyard discover                                           Describe repository capabilities without executing code
   traceyard plan [--base <sha>]                                Persist a bounded change-aware plan for the current tree
@@ -83,9 +78,10 @@ Options:
   --plan <id>        Select a persisted workflow plan for run or inspect
   --surface-offset <n>  Page affected surfaces in workflow inspection
   --surface-limit <n>   Number of affected surfaces to return (maximum 20)
-  --agent <name>     Setup target: claude, codex, antigravity, cursor, all, or auto
+  --agent <name>     Optional local MCP registration target for setup (auto detects claude, codex, antigravity, cursor)
   --origin <url>     Hosted Traceyard server URL (default: https://traceyard.pilotsaviour229.workers.dev)
   --local-only       Skip hosted GitHub OAuth during setup
+  --legacy-only      With uninstall, remove only legacy global MCP entries and instruction blocks
   --no-browser       Print the authorization URL instead of opening a browser
   --reauth           Force fresh hosted GitHub OAuth during setup
   --keep-auth        Keep stored hosted credentials during uninstall
@@ -120,6 +116,7 @@ const options = {
   "no-browser": { type: "boolean", default: false },
   reauth: { type: "boolean", default: false },
   "keep-auth": { type: "boolean", default: false },
+  "legacy-only": { type: "boolean", default: false },
   help: { type: "boolean", short: "h", default: false },
   version: { type: "boolean", short: "v", default: false },
 };
@@ -139,7 +136,20 @@ const allowed = {
   inspect: ["offset", "limit", "plan", "surfaceOffset", "surfaceLimit"],
   receipt: [],
 };
-const commandFlags = ["at", "from", "before", "after", "case", "failure", "offset", "limit", "surfaceOffset", "surfaceLimit", "base", "plan"];
+const commandFlags = [
+  "at",
+  "from",
+  "before",
+  "after",
+  "case",
+  "failure",
+  "offset",
+  "limit",
+  "surfaceOffset",
+  "surfaceLimit",
+  "base",
+  "plan",
+];
 
 const MAX_FAILURES = 5;
 const MAX_MESSAGE = 600;
@@ -278,11 +288,15 @@ function text(result) {
         `  Plan: ${plan.planId}; ${plan.selectedCount} selected, ${plan.omittedCount} omitted; coverage ${plan.coverage.status}.`,
       );
       for (const check of plan.checks.slice(0, 8))
-        lines.push(`    ${check.decision.padEnd(8)} ${check.id}  ${check.target} — ${check.reason}`);
+        lines.push(
+          `    ${check.decision.padEnd(8)} ${check.id}  ${check.target} — ${check.reason}`,
+        );
       for (const surface of plan.affectedSurfaces)
         lines.push(`    surface  ${surface.kind.padEnd(18)} ${surface.path}`);
       if (plan.affectedSurfacePage.nextOffset !== null)
-        lines.push(`    More affected surfaces: traceyard inspect --plan ${workflowId} --surface-offset ${plan.affectedSurfacePage.nextOffset}`);
+        lines.push(
+          `    More affected surfaces: traceyard inspect --plan ${workflowId} --surface-offset ${plan.affectedSurfacePage.nextOffset}`,
+        );
     }
   }
   for (const warning of result.warnings) lines.push(`  Note: ${warning}`);
@@ -318,16 +332,37 @@ export async function main(argv, io = defaultIo(), { env = process.env, fetcher 
   }
   if (command === "setup") {
     if (rest.length)
-      return emit(usageResult("traceyard setup takes no positional arguments.", "setup"), values.json, io);
-    const allowedSetupFlags = new Set(["json", "agent", "repo", "origin", "local-only", "no-browser", "reauth", "timeout"]);
+      return emit(
+        usageResult("traceyard setup takes no positional arguments.", "setup"),
+        values.json,
+        io,
+      );
+    const allowedSetupFlags = new Set([
+      "json",
+      "agent",
+      "repo",
+      "origin",
+      "local-only",
+      "no-browser",
+      "reauth",
+      "timeout",
+    ]);
     const invalid = Object.entries(parsedValues).find(
       ([key, value]) => !allowedSetupFlags.has(key) && value !== false && value !== undefined,
     )?.[0];
     if (invalid)
-      return emit(usageResult(`--${invalid} doesn't apply to traceyard setup.`, "setup"), values.json, io);
+      return emit(
+        usageResult(`--${invalid} doesn't apply to traceyard setup.`, "setup"),
+        values.json,
+        io,
+      );
     const timeoutSec = values.timeout === undefined ? 180 : Number(values.timeout);
     if (!Number.isInteger(timeoutSec) || timeoutSec < 1 || timeoutSec > 600) {
-      return emit(usageResult("--timeout must be an integer between 1 and 600 seconds.", "setup"), values.json, io);
+      return emit(
+        usageResult("--timeout must be an integer between 1 and 600 seconds.", "setup"),
+        values.json,
+        io,
+      );
     }
     const result = await setupTraceyard({
       agent: values.agent ?? "auto",
@@ -353,22 +388,74 @@ export async function main(argv, io = defaultIo(), { env = process.env, fetcher 
   }
   if (command === "doctor") {
     if (rest.length)
-      return emit(usageResult("traceyard doctor takes no positional arguments.", "doctor"), values.json, io);
+      return emit(
+        usageResult("traceyard doctor takes no positional arguments.", "doctor"),
+        values.json,
+        io,
+      );
     const result = await diagnoseSetup({ repo: values.repo, origin: values.origin, env, fetcher });
     if (values.json) {
       io.stdout(JSON.stringify(result));
     } else {
+      const integration = result.projectIntegration;
       const lines = [
         `Traceyard doctor: ${result.status}`,
         `Origin: ${result.origin}`,
         `Repository: ${result.repository.detected ? `${result.repository.root}${result.repository.selectedRepository ? ` (${result.repository.selectedRepository})` : ""}` : "none"}`,
+        `Project integration: ${integration.status}${integration.version ? ` (v${integration.version})` : ""}${integration.repositoryRoot ? ` — ${integration.repositoryRoot}` : ""}`,
+      ];
+      for (const check of integration.checks ?? []) {
+        lines.push(
+          `  ${check.path}: ${check.state ?? check.status}${check.reason ? ` — ${check.reason}` : ""}`,
+        );
+      }
+      lines.push(
         `Local MCP: ${result.localMcp.ok ? `ok (${result.localMcp.toolCount} tools)` : `failed (${result.localMcp.error})`}`,
         `Hosted: ${result.hosted.status} — ${result.hosted.summary}`,
-      ];
+      );
       for (const a of result.agents) {
         if (a.detected || a.mcpConfigured || a.instructionConfigured || a.mcpError) {
           lines.push(
-            `  ${a.agent}: detected=${a.detected}, mcp=${a.mcpError ? `error(${a.mcpError})` : a.mcpConfigured}, instructions=${a.instructionConfigured}`,
+            `  ${a.agent}: detected=${a.detected}, mcp=${a.mcpError ? `error(${a.mcpError})` : a.mcpConfigured}, legacyInstructions=${a.instructionConfigured}`,
+          );
+        }
+      }
+      for (const warning of result.warnings ?? []) lines.push(`Warning: ${warning}`);
+      io.stdout(lines.join("\n"));
+    }
+    return result.exitCode;
+  }
+  if (command === "uninstall" || command === "disconnect") {
+    if (rest.length)
+      return emit(
+        usageResult(`traceyard ${command} takes no positional arguments.`, command),
+        values.json,
+        io,
+      );
+    const legacyOnly = Boolean(parsedValues["legacy-only"]);
+    const result = await uninstallTraceyard({
+      agent: values.agent ?? "all",
+      revokeHosted: !legacyOnly && !parsedValues["keep-auth"],
+      legacyOnly,
+      repo: values.repo,
+      origin: values.origin,
+      env,
+      fetcher,
+    });
+    if (values.json) {
+      io.stdout(JSON.stringify(result));
+    } else {
+      const lines = [`Traceyard ${command}: ${result.status}`, result.summary];
+      for (const file of result.project?.files ?? []) {
+        lines.push(`  ${file.status}: ${file.path}`);
+      }
+      for (const conflict of result.project?.conflicts ?? []) {
+        lines.push(`  CONFLICT: ${conflict.path} — ${conflict.reason ?? "modified"}`);
+      }
+      for (const entry of result.results ?? []) {
+        if (entry.instructionRemoved || entry.mcpRemoved || entry.errors.length) {
+          lines.push(
+            `  ${entry.agent}: instructionsRemoved=${entry.instructionRemoved}, mcpRemoved=${entry.mcpRemoved}${entry.errors.length ? `, errors=${entry.errors.join("; ")}` : ""}`,
           );
         }
       }
@@ -376,23 +463,14 @@ export async function main(argv, io = defaultIo(), { env = process.env, fetcher 
     }
     return result.exitCode;
   }
-  if (command === "uninstall" || command === "disconnect") {
-    if (rest.length)
-      return emit(usageResult(`traceyard ${command} takes no positional arguments.`, command), values.json, io);
-    const result = await uninstallTraceyard({
-      agent: values.agent ?? "all",
-      revokeHosted: !parsedValues["keep-auth"],
-      origin: values.origin,
-      env,
-      fetcher,
-    });
-    io.stdout(values.json ? JSON.stringify(result) : `Traceyard ${command}: ${result.status}\n${result.summary}`);
-    return result.exitCode;
-  }
   if (command === "auth") {
     const sub = rest[0] ?? "status";
     if (rest.length > 1 || !["status", "login", "logout"].includes(sub)) {
-      return emit(usageResult("Usage: traceyard auth <status|login|logout>", "auth"), values.json, io);
+      return emit(
+        usageResult("Usage: traceyard auth <status|login|logout>", "auth"),
+        values.json,
+        io,
+      );
     }
     const { loginWithOAuth, revokeStoredAuth } = await import("./auth.mjs");
     const { createCredentialStore, normalizeOrigin } = await import("./credentials.mjs");
@@ -429,10 +507,16 @@ export async function main(argv, io = defaultIo(), { env = process.env, fetcher 
         backend: creds.backend,
         expiresAt: creds.expiresAt,
       };
-      io.stdout(values.json ? JSON.stringify(out) : `Authenticated with ${targetOrigin} (${creds.backend}).`);
+      io.stdout(
+        values.json
+          ? JSON.stringify(out)
+          : `Authenticated with ${targetOrigin} (${creds.backend}).`,
+      );
       return EXIT.OK;
     }
-    const repoCtx = await inspectRepositoryContext(values.repo ? resolve(values.repo) : process.cwd());
+    const repoCtx = await inspectRepositoryContext(
+      values.repo ? resolve(values.repo) : process.cwd(),
+    );
     const probe = await probeHostedCapabilities({
       origin: targetOrigin,
       repository: repoCtx.selectedRepository,
@@ -441,11 +525,19 @@ export async function main(argv, io = defaultIo(), { env = process.env, fetcher 
       fetcher,
     });
     const out = { command: "auth", action: "status", ...probe };
-    io.stdout(values.json ? JSON.stringify(out) : `${probe.status}: ${probe.summary}${probe.browserUrl ? `\n${probe.browserUrl}` : ""}`);
+    io.stdout(
+      values.json
+        ? JSON.stringify(out)
+        : `${probe.status}: ${probe.summary}${probe.browserUrl ? `\n${probe.browserUrl}` : ""}`,
+    );
     return EXIT.OK;
   }
   if (values.agent !== undefined)
-    return emit(usageResult("--agent applies only to traceyard setup or uninstall.", knownCommand(command)), values.json, io);
+    return emit(
+      usageResult("--agent applies only to traceyard setup or uninstall.", knownCommand(command)),
+      values.json,
+      io,
+    );
   if (command === "mcp") {
     if (rest.length) return emit(usageResult("traceyard mcp takes no arguments.", null), false, io);
     const { serveMcp } = await import("./mcp.mjs");
@@ -700,10 +792,23 @@ async function workflowSelection(ctx) {
   const pointer = ctx.values.plan
     ? { workflowId: ctx.values.plan }
     : await latestWorkflow(ctx.stateDir);
-  if (!pointer?.workflowId) return { workflow: null, state: "blocked", message: "No saved plan was found. Run `traceyard plan` first." };
+  if (!pointer?.workflowId)
+    return {
+      workflow: null,
+      state: "blocked",
+      message: "No saved plan was found. Run `traceyard plan` first.",
+    };
   if (!workflowReferenceIsValid(pointer.workflowId))
-    return { workflow: null, state: "blocked", message: "The workflow reference is invalid. Run `traceyard plan` to create a fresh plan." };
-  return refreshWorkflow({ root: ctx.root, stateDir: ctx.stateDir, workflowId: pointer.workflowId });
+    return {
+      workflow: null,
+      state: "blocked",
+      message: "The workflow reference is invalid. Run `traceyard plan` to create a fresh plan.",
+    };
+  return refreshWorkflow({
+    root: ctx.root,
+    stateDir: ctx.stateDir,
+    workflowId: pointer.workflowId,
+  });
 }
 
 function workflowResult(workflow, options = {}) {
@@ -719,7 +824,11 @@ async function planChange(ctx) {
   try {
     result = await createWorkflowPlan({ root: ctx.root, stateDir: ctx.stateDir, base });
   } catch (error) {
-    if (/500-path bound|No changed paths|at least one commit|repository root changed/i.test(error.message))
+    if (
+      /500-path bound|No changed paths|at least one commit|repository root changed/i.test(
+        error.message,
+      )
+    )
       return {
         verdict: "BLOCKED",
         summary: error.message,
@@ -741,7 +850,11 @@ async function planChange(ctx) {
     };
   const workflow = workflowResult(result.workflow);
   const runnable = result.workflow.plan.selected.find(
-    (check) => check.kind === "test" && check.invocation.kind === "test-file" && check.invocation.runner && !check.prerequisites.length,
+    (check) =>
+      check.kind === "test" &&
+      check.invocation.kind === "test-file" &&
+      check.invocation.runner &&
+      !check.prerequisites.length,
   );
   return {
     verdict: "AVAILABLE",
@@ -791,7 +904,8 @@ async function runPlannedCheck(ctx) {
   if (!workflow.identity.worktreeComplete)
     return {
       verdict: "BLOCKED",
-      summary: "The plan's working-tree fingerprint was incomplete, so Traceyard cannot bind a run to all local inputs.",
+      summary:
+        "The plan's working-tree fingerprint was incomplete, so Traceyard cannot bind a run to all local inputs.",
       next: "Reduce the number of untracked files or otherwise make the worktree snapshot complete, then run `traceyard plan` again.",
       test: null,
       runs: [],
@@ -799,21 +913,26 @@ async function runPlannedCheck(ctx) {
       warnings: ["No test was executed because local input identity could not be established."],
     };
   const candidates = workflow.plan.selected.filter(
-    (check) => check.kind === "test" && check.invocation.kind === "test-file" && check.invocation.runner,
+    (check) =>
+      check.kind === "test" && check.invocation.kind === "test-file" && check.invocation.runner,
   );
   let selected;
   if (ctx.testInput) {
     if (!/^check_[a-f0-9]{20}$/.test(ctx.testInput))
       throw new UsageError("Pass a selected check ID such as check_<20 hex characters>.");
     selected = workflow.plan.selected.find((check) => check.id === ctx.testInput);
-    if (!selected) throw new UsageError(`${ctx.testInput} is not a selected check in ${workflow.workflowId}.`);
+    if (!selected)
+      throw new UsageError(`${ctx.testInput} is not a selected check in ${workflow.workflowId}.`);
   } else if (candidates.length === 1) selected = candidates[0];
   else if (candidates.length > 1)
-    throw new UsageError(`This plan has ${candidates.length} supported test checks; pass one check ID from the plan.`);
+    throw new UsageError(
+      `This plan has ${candidates.length} supported test checks; pass one check ID from the plan.`,
+    );
   else {
     return {
       verdict: "BLOCKED",
-      summary: "The plan contains no selected test-file check with a supported local adapter. Package scripts are inspectable candidates but are not executed by this run command.",
+      summary:
+        "The plan contains no selected test-file check with a supported local adapter. Package scripts are inspectable candidates but are not executed by this run command.",
       next: `Inspect ${workflow.workflowId} and its prerequisites; no repository script was executed.`,
       test: null,
       runs: [],
@@ -821,7 +940,11 @@ async function runPlannedCheck(ctx) {
       warnings: [],
     };
   }
-  if (selected.kind !== "test" || selected.invocation.kind !== "test-file" || !selected.invocation.runner)
+  if (
+    selected.kind !== "test" ||
+    selected.invocation.kind !== "test-file" ||
+    !selected.invocation.runner
+  )
     return {
       verdict: "BLOCKED",
       summary: `${selected.id} is not a supported local test-file invocation.`,
@@ -844,15 +967,20 @@ async function runPlannedCheck(ctx) {
   const testPath = selected.invocation.path;
   const result = await check({ ...ctx, testInput: testPath, values: { ...ctx.values } });
   await rememberEvidence(ctx.stateDir, result.runs ?? []);
-  const after = await refreshWorkflow({ root: ctx.root, stateDir: ctx.stateDir, workflowId: workflow.workflowId });
+  const after = await refreshWorkflow({
+    root: ctx.root,
+    stateDir: ctx.stateDir,
+    workflowId: workflow.workflowId,
+  });
   const run = result.runs?.[0];
-  const state = after.state === "stale"
-    ? "stale"
-    : result.verdict === "BLOCKED"
-      ? "blocked"
-      : run?.cached
-        ? "cached"
-        : "completed";
+  const state =
+    after.state === "stale"
+      ? "stale"
+      : result.verdict === "BLOCKED"
+        ? "blocked"
+        : run?.cached
+          ? "cached"
+          : "completed";
   const updated = await appendWorkflowExecution(ctx.stateDir, workflow.workflowId, {
     phase: "run",
     checkId: selected.id,
@@ -871,9 +999,10 @@ async function runPlannedCheck(ctx) {
   return {
     ...result,
     summary: result.summary,
-    next: after.state === "stale"
-      ? "The plan or working tree changed during the run; inspect this evidence as stale and replan before another run."
-      : result.next,
+    next:
+      after.state === "stale"
+        ? "The plan or working tree changed during the run; inspect this evidence as stale and replan before another run."
+        : result.next,
     workflow: workflowResult(updated ?? after.workflow),
     warnings: [...(result.warnings ?? []), ...(after.state === "stale" ? [after.message] : [])],
   };
@@ -1279,7 +1408,8 @@ async function inspect(ctx) {
     if (!workflowReferenceIsValid(workflowId))
       return {
         verdict: "BLOCKED",
-        summary: "That workflow reference is invalid. Workflow IDs use wf_ followed by 24 lowercase hexadecimal characters.",
+        summary:
+          "That workflow reference is invalid. Workflow IDs use wf_ followed by 24 lowercase hexadecimal characters.",
         next: "Run `traceyard plan` to create a valid persistent plan.",
         test: null,
         runs: [],
@@ -1289,18 +1419,26 @@ async function inspect(ctx) {
     if (!refreshed.workflow)
       return {
         verdict: "BLOCKED",
-        summary: refreshed.message ?? "That workflow reference is invalid, missing, or expired from local retention.",
+        summary:
+          refreshed.message ??
+          "That workflow reference is invalid, missing, or expired from local retention.",
         next: "Run `traceyard plan` to create a fresh workflow plan.",
         test: null,
         runs: [],
         warnings: [],
       };
     return {
-      verdict: refreshed.state === "stale" ? "INCONCLUSIVE" : refreshed.state === "blocked" ? "BLOCKED" : "AVAILABLE",
+      verdict:
+        refreshed.state === "stale"
+          ? "INCONCLUSIVE"
+          : refreshed.state === "blocked"
+            ? "BLOCKED"
+            : "AVAILABLE",
       summary: `Workflow ${workflowId} is ${refreshed.state}; ${refreshed.workflow.plan.selected.length} checks are selected and ${refreshed.workflow.plan.omitted.length} are omitted.`,
-      next: refreshed.state === "stale"
-        ? "Review the stale inputs and run `traceyard plan` to create a new plan."
-        : "Pass this workflow ID to `traceyard run`, or inspect an execution's evidence ID for its log.",
+      next:
+        refreshed.state === "stale"
+          ? "Review the stale inputs and run `traceyard plan` to create a new plan."
+          : "Pass this workflow ID to `traceyard run`, or inspect an execution's evidence ID for its log.",
       test: null,
       runs: [],
       workflow: workflowResult(refreshed.workflow, {
@@ -1309,7 +1447,9 @@ async function inspect(ctx) {
         surfaceOffset: Number(ctx.values.surfaceOffset ?? 0),
         surfaceLimit: Number(ctx.values.surfaceLimit ?? 20),
       }),
-      warnings: refreshed.message ? [refreshed.message] : [...refreshed.workflow.plan.coverage.warnings],
+      warnings: refreshed.message
+        ? [refreshed.message]
+        : [...refreshed.workflow.plan.coverage.warnings],
     };
   }
   if (!ctx.testInput) {
@@ -1317,7 +1457,11 @@ async function inspect(ctx) {
     const receipts = await listReceipts(ctx.stateDir, 5);
     const saved = await latestWorkflow(ctx.stateDir);
     const refreshed = saved
-      ? await refreshWorkflow({ root: ctx.root, stateDir: ctx.stateDir, workflowId: saved.workflowId })
+      ? await refreshWorkflow({
+          root: ctx.root,
+          stateDir: ctx.stateDir,
+          workflowId: saved.workflowId,
+        })
       : null;
     return {
       verdict: refreshed?.state === "stale" ? "INCONCLUSIVE" : "AVAILABLE",
@@ -1404,20 +1548,29 @@ async function attachWorkflowEvidence(ctx, result, phase) {
   const saved = await latestWorkflow(ctx.stateDir);
   if (!saved) return;
   const check = saved.plan.selected.find(
-    (item) => item.kind === "test" && item.invocation.kind === "test-file" && item.invocation.path === result.test.path,
+    (item) =>
+      item.kind === "test" &&
+      item.invocation.kind === "test-file" &&
+      item.invocation.path === result.test.path,
   );
   if (!check) return;
-  const refreshed = await refreshWorkflow({ root: ctx.root, stateDir: ctx.stateDir, workflowId: saved.workflowId });
-  const run = phase === "verify"
-    ? result.runs?.findLast((item) => item.role === "candidate")
-    : result.runs?.findLast((item) => item.evidenceId);
-  const state = refreshed.state === "stale"
-    ? "stale"
-    : result.verdict === "BLOCKED"
-      ? "blocked"
-      : run?.cached
-        ? "cached"
-        : "completed";
+  const refreshed = await refreshWorkflow({
+    root: ctx.root,
+    stateDir: ctx.stateDir,
+    workflowId: saved.workflowId,
+  });
+  const run =
+    phase === "verify"
+      ? result.runs?.findLast((item) => item.role === "candidate")
+      : result.runs?.findLast((item) => item.evidenceId);
+  const state =
+    refreshed.state === "stale"
+      ? "stale"
+      : result.verdict === "BLOCKED"
+        ? "blocked"
+        : run?.cached
+          ? "cached"
+          : "completed";
   await appendWorkflowExecution(ctx.stateDir, saved.workflowId, {
     phase,
     checkId: check.id,
@@ -1432,11 +1585,11 @@ async function attachWorkflowEvidence(ctx, result, phase) {
       inputFingerprint: saved.identity.inputFingerprint,
       exactPlannedCommit: Boolean(
         phase === "verify" &&
-          run?.commit === saved.identity.headCommit &&
-          saved.identity.worktreeClean &&
-          saved.identity.worktreeComplete &&
-          refreshed.state !== "stale" &&
-          refreshed.workflow?.identity.inputFingerprint === saved.identity.inputFingerprint,
+        run?.commit === saved.identity.headCommit &&
+        saved.identity.worktreeClean &&
+        saved.identity.worktreeComplete &&
+        refreshed.state !== "stale" &&
+        refreshed.workflow?.identity.inputFingerprint === saved.identity.inputFingerprint,
       ),
     },
   });

@@ -1,12 +1,12 @@
 import type { loginWithOAuth } from "./auth.mjs";
 import type { CredentialStore } from "./credentials.mjs";
+import type { ProjectIntegrationCheck, ProjectIntegrationResult } from "./project-integration.mjs";
 import type { RepositoryContext } from "./routing.mjs";
 
 export type SetupAgent = "claude" | "codex" | "antigravity" | "cursor";
 export type SetupTarget = SetupAgent | "auto" | "all" | string;
-export type SetupAgentStatus = "INSTALLED" | "ALREADY_INSTALLED" | "MANUAL_REQUIRED" | "ERROR";
-export type SetupStatus = "NEEDS_SELECTION" | "ERROR" | "READY" | "LOCAL_READY" | "MANUAL_REQUIRED";
-
+export type SetupAgentStatus = "INSTALLED" | "ALREADY_INSTALLED" | "ERROR";
+export type SetupStatus = "ERROR" | "CONFLICT" | "READY" | "LOCAL_READY";
 export interface SetupAgentResult {
   agent: SetupAgent;
   status: SetupAgentStatus;
@@ -15,7 +15,6 @@ export interface SetupAgentResult {
   mcpPath: string | null;
   mcpStatus: string;
   instructionStatus: string;
-  instruction?: string;
   error?: string;
   next: string;
 }
@@ -27,7 +26,9 @@ export interface SetupResult {
   agents: SetupAgent[];
   detectedAgents: SetupAgent[];
   results: SetupAgentResult[];
-  repositoryFilesModified: false;
+  repositoryFilesModified: boolean;
+  projectIntegration?: ProjectIntegrationResult;
+  legacyInstructions?: { removed: string[]; errors: string[] };
   repository?: RepositoryContext;
   local?: {
     verified: boolean;
@@ -91,6 +92,17 @@ export function diagnoseSetup(options?: {
   status: "HEALTHY" | "NEEDS_ATTENTION";
   exitCode: number;
   origin: string;
+  projectIntegration: {
+    repositoryRoot: string | null;
+    version: string;
+    origin: string;
+    status: string;
+    checks: ProjectIntegrationCheck[];
+    relativeRoot?: string;
+    error?: string;
+  };
+  legacyGlobalInstructions: boolean;
+  warnings: string[];
   agents: Array<{
     agent: SetupAgent;
     detected: boolean;
@@ -99,6 +111,7 @@ export function diagnoseSetup(options?: {
     mcpError: string | null;
     instructionPath: string | null;
     instructionConfigured: boolean;
+    instructionError: string | null;
   }>;
   localMcp: { ok: boolean; toolCount: number; tools: string[]; error?: string };
   repository: RepositoryContext;
@@ -108,15 +121,23 @@ export function diagnoseSetup(options?: {
 export function uninstallTraceyard(options?: {
   agent?: SetupTarget;
   revokeHosted?: boolean;
+  legacyOnly?: boolean;
+  repo?: string;
   origin?: string;
   env?: Record<string, string | undefined>;
   store?: CredentialStore;
   fetcher?: typeof fetch;
 }): Promise<{
   command: "uninstall";
-  status: "DISCONNECTED" | "ERROR";
+  status: "DISCONNECTED" | "ERROR" | "CONFLICT";
   exitCode: number;
-  results: Array<{ agent: SetupAgent; instructionRemoved: boolean; mcpRemoved: boolean; errors: string[] }>;
+  project: ProjectIntegrationResult | null;
+  results: Array<{
+    agent: SetupAgent;
+    instructionRemoved: boolean;
+    mcpRemoved: boolean;
+    errors: string[];
+  }>;
   hosted: { hadCredentials: boolean; remoteRevoked: boolean; origin: string } | null;
   summary: string;
 }>;
